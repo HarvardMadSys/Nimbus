@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+
+{% block site_meta %}
+  {# Material treats alternate links in the head as site roots and fetches
+     a sitemap at each one. The i18n plugin supplies page URLs instead.
+     Keep those URLs in the language selector and the shared sitemap. #}
+  {% set links = config.extra.alternate | default([]) %}
+  {% set languages = links | list %}
+  {% set _ = links.clear() %}
+  {{ super() }}
+  {% set _ = links.extend(languages) %}
+{% endblock %}

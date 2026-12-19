@@ -1,0 +1,123 @@
+# The llm-nimbus docs site, in English and Chinese. From the repository's root:
+#   uv sync --locked --group docs
+#   uv run --locked mkdocs serve    # or: mkdocs build --strict
+site_name: Nimbus
+site_description: Serving LLMs on Local GPUs with SLO-Aware Remote Offloading
+# Set NIMBUS_DOCS_URL to the full site root when serving elsewhere.
+site_url: !ENV [NIMBUS_DOCS_URL, "https://harvardmadsys.github.io/Nimbus/"]
+repo_url: https://github.com/HarvardMadSys/Nimbus
+edit_uri: ""
+repo_name: HarvardMadSys/Nimbus
+copyright: Harvard MadSys Lab, Harvard SEAS. MIT licensed.
+
+docs_dir: docs
+site_dir: site
+
+validation:
+  anchors: warn
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+
+theme:
+  name: material
+  custom_dir: overrides
+  favicon: assets/favicon.svg
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.tracking
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  font:
+    text: Inter
+    code: JetBrains Mono
+  icon:
+    logo: material/cloud-sync-outline
+    repo: fontawesome/brands/github
+
+extra_css:
+  - assets/nimbus.css
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  # The changelog page includes the repository's CHANGELOG.md.
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
+
+# In the public repository the maintainers' notes and the note on the brand
+# assets sit under docs/ and are not published.
+exclude_docs: |
+  maintainers/
+  assets/README.md
+
+plugins:
+  - search
+  - i18n:
+      docs_structure: suffix
+      fallback_to_default: true
+      languages:
+        - locale: en
+          default: true
+          name: English
+          build: true
+        - locale: zh
+          name: 简体中文
+          build: true
+          nav_translations:
+            Home: 首页
+            User Guide: 使用指南
+            Installation: 安装
+            Core concepts: 核心概念
+            Calibration: 引擎标定
+            Admission server: 准入服务
+            API boundaries: 能力边界
+            API Reference: API 参考
+            Python API: Python API
+            Changelog: 变更记录
+
+nav:
+  - Home: index.md
+  - User Guide:
+      - Installation: guide/installation.md
+      - Core concepts: guide/concepts.md
+      - Calibration: guide/calibration.md
+      - Admission server: guide/server.md
+      - API boundaries: guide/boundaries.md
+  - API Reference:
+      - Python API: reference/api.md
+  - Changelog: changelog.md

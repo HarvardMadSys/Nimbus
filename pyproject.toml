@@ -1,0 +1,87 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-nimbus"
+version = "0.1.0"
+description = "SLO-aware routing of LLM requests between one local engine and a remote provider, for a host that does its own I/O"
+readme = "README.md"
+requires-python = ">=3.11,<3.15"
+license = "MIT"
+authors = [
+  { name = "Glen Liu" },
+  { name = "Muxin Tian" },
+  { name = "Yiyu Liu" },
+  { name = "Zhaoyuan Su" },
+  { name = "Juncheng Yang" },
+]
+dependencies = []
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+# SGLang's parts in llm_nimbus/engines/: the cache mirror and its event subscriber.
+sglang = ["numpy>=1.26", "pyzmq>=26", "msgspec>=0.18"]
+# Calibration, llm_nimbus/calibrate.py: its fits and the rows it measures.
+calibrate = ["numpy>=1.26", "orjson>=3.10"]
+# The router as a process, llm_nimbus/server/: the HTTP endpoint, the engine
+# adapters and their upstream, the tokenizer, and the calibration command, with
+# what the two extras above hold.
+server = [
+    "fastapi>=0.115",
+    "h11>=0.16",
+    "httpx>=0.27",
+    "jinja2>=3.1",
+    "msgspec>=0.18",
+    "numpy>=1.26",
+    "orjson>=3.10",
+    "pyzmq>=26",
+    "transformers>=4.45",
+    "uvicorn>=0.30",
+]
+
+[project.urls]
+Homepage = "https://github.com/HarvardMadSys/Nimbus"
+Repository = "https://github.com/HarvardMadSys/Nimbus"
+Documentation = "https://harvardmadsys.github.io/Nimbus/"
+Changelog = "https://github.com/HarvardMadSys/Nimbus/blob/main/CHANGELOG.md"
+Issues = "https://github.com/HarvardMadSys/Nimbus/issues"
+
+[tool.setuptools]
+packages = ["llm_nimbus", "llm_nimbus.engines", "llm_nimbus.server"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+llm_nimbus = ["py.typed"]
+
+[dependency-groups]
+# What the suites need, the server extra's packages, and the linting.
+dev = [
+    "fastapi>=0.115",
+    "h11>=0.16",
+    "httpx>=0.27",
+    "jinja2>=3.1",
+    "msgspec>=0.18",
+    "numpy>=1.26",
+    "orjson>=3.10",
+    "pyzmq>=26",
+    "ruff>=0.16.4",
+    "transformers>=4.45",
+    "uvicorn>=0.30",
+]
+# What mkdocs.yml builds the docs site with.
+docs = [
+    "mkdocs>=1.6.1,<2",
+    "mkdocs-material>=9.5",
+    "mkdocs-static-i18n>=1.3",
+]
