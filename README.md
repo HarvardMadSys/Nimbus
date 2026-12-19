@@ -39,7 +39,7 @@ python -m pip install llm-nimbus
 
 ## Quickstart
 
-To try Nimbus without a running engine, [run the offline example](#try-it-without-a-gpu).
+To try Nimbus without a running engine, [run the offline examples](#try-it-without-a-gpu).
 
 In an asyncio gateway, call `start_driver` once per engine on the running event
 loop. Share the driver across requests. Use a [calibrated profile](https://harvardmadsys.github.io/Nimbus/guide/calibration/)
@@ -85,13 +85,18 @@ routing decision. It needs no model weights, API keys or additional packages.
 git clone --depth 1 https://github.com/HarvardMadSys/Nimbus.git
 cd Nimbus
 python -m examples.basic
+python -m examples.gateway
 ```
+
+The [asyncio gateway](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/gateway.py)
+shares one Nimbus driver across two requests. It uses simulated streams to
+show how to report token counts on both routes.
 
 ### Run the HTTP server
 
 Run one Nimbus server alongside each SGLang or llama.cpp engine. The server
-streams local responses back to your gateway. On **HTTP 409**, your gateway
-sends the original request to the remote provider.
+streams local responses back to your gateway. Forward the original request
+to the provider only on **HTTP 409** with error type `nimbus_declined`.
 
 ```bash
 python -m pip install 'llm-nimbus[server]'
@@ -102,6 +107,14 @@ python -m pip install 'llm-nimbus[server]'
 and [start the server](https://harvardmadsys.github.io/Nimbus/guide/server/#starting-the-server).
 Send streaming OpenAI-compatible requests with the
 [gateway headers](https://harvardmadsys.github.io/Nimbus/guide/server/#request-headers).
+
+The [HTTP client example](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/server.py)
+streams the reply and keeps provider credentials on the remote client.
+Set `PROVIDER_API_KEY` and use a model served by both endpoints.
+
+```bash
+python -m examples.server --model MODEL --provider https://provider.example/v1
+```
 
 ## Documentation
 
@@ -141,8 +154,6 @@ If you use Nimbus in your research, please cite [our paper](https://arxiv.org/ab
 ## License
 
 Nimbus is available under the [MIT License](https://github.com/HarvardMadSys/Nimbus/blob/main/LICENSE).
-See [Brand assets](https://github.com/HarvardMadSys/Nimbus/blob/main/docs/assets/README.md)
-for guidance on Harvard names and logos.
 
 <p align="center">
   Developed by the <a href="https://juncheng.seas.harvard.edu/">Harvard MadSys Lab</a> at <a href="https://seas.harvard.edu/">Harvard SEAS</a>.

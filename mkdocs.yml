@@ -21,7 +21,7 @@ validation:
 
 theme:
   name: material
-  custom_dir: overrides
+  custom_dir: docs/theme
   favicon: assets/favicon.svg
   palette:
     - media: "(prefers-color-scheme: light)"
@@ -79,9 +79,9 @@ markdown_extensions:
       base_path: ["."]
       check_paths: true
 
-# In the public repository the maintainers' notes and the note on the brand
-# assets sit under docs/ and are not published.
+# Keep templates and repository-only notes out of the published site.
 exclude_docs: |
+  theme/
   maintainers/
   assets/README.md
 

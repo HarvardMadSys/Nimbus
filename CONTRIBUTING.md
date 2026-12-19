@@ -59,13 +59,12 @@ the first request that took an unexpected route.
 The core library test suite uses only the Python standard library:
 
 ```bash
-python -m unittest discover -s llm_nimbus/tests -t .
+python -m unittest discover -s tests/core -t .
 ```
 
 To run both the library and HTTP server suites with development dependencies:
 
 ```bash
 uv sync --locked
-uv run --locked python -m unittest discover -s llm_nimbus/tests -t .
-uv run --locked python -m unittest discover -s llm_nimbus/server/tests -t .
+uv run --locked python -m unittest discover -s tests -t .
 ```

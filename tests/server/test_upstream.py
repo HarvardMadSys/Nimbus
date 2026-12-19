@@ -18,7 +18,6 @@ from typing import Self
 
 import httpx
 
-from llm_nimbus.server.tests.fixtures import sse
 from llm_nimbus.server.upstream import (
     Chunk,
     Upstream,
@@ -27,6 +26,7 @@ from llm_nimbus.server.upstream import (
     parse_event,
     tokens_in,
 )
+from tests.server.fixtures import sse
 
 
 def mock_endpoint(events: list[dict]) -> Upstream:

@@ -14,7 +14,7 @@ from dataclasses import replace
 from llm_nimbus.engine_model import block_ends
 from llm_nimbus.profile import Pass, Profile, Provider, StepModel
 from llm_nimbus.scoring import slo_outcome
-from llm_nimbus.tests.fixtures import CHAT_SLO, CODING_SLO, PROFILE
+from tests.fixtures import CHAT_SLO, CODING_SLO, PROFILE
 
 STEP = StepModel(
     prefill_batch_overhead_ms=10.0,

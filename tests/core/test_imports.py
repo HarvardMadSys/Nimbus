@@ -28,7 +28,7 @@ EXTRAS = {
 # The server, a package of its own in the server extra, which nothing else in the
 # library imports.
 SERVER = "server"
-# Imports every module of the library but its tests, the server, and those an
+# Imports every module of the library but the server and those an
 # extra holds, in a fresh interpreter, and prints the top-level packages that
 # loaded beyond the standard library and those the interpreter started with.
 PROBE = f"""
@@ -36,7 +36,7 @@ import importlib, pkgutil, sys
 before = set(sys.modules)
 import llm_nimbus
 for module in pkgutil.iter_modules(llm_nimbus.__path__):
-    if module.name not in {sorted({"tests", SERVER, *EXTRAS})!r}:
+    if module.name not in {sorted({SERVER, *EXTRAS})!r}:
         importlib.import_module("llm_nimbus." + module.name)
 loaded = {{name.partition(".")[0] for name in set(sys.modules) - before}}
 print(" ".join(sorted(loaded - set(sys.stdlib_module_names) - {{"llm_nimbus"}})))
@@ -102,6 +102,9 @@ def imported(path: Path) -> set[str]:
 
 
 class Imports(unittest.TestCase):
+    def test_no_test_modules_in_the_library(self) -> None:
+        self.assertEqual(list(LIBRARY.rglob("test_*.py")), [])
+
     def test_the_library_imports_only_the_standard_library(self) -> None:
         probe = subprocess.run(
             [sys.executable, "-c", PROBE],

@@ -42,9 +42,9 @@ from llm_nimbus.calibrate import (
 )
 from llm_nimbus.profile import Profile, StepModel
 from llm_nimbus.server.engines import LlamaCpp, Sglang
-from llm_nimbus.server.tests.fixtures import PROFILE
-from llm_nimbus.server.tests.llama_server import N_BATCH, FakeLlamaServer, FakeTask
 from llm_nimbus.server.upstream import Upstream
+from tests.server.fixtures import PROFILE
+from tests.server.llama_server import N_BATCH, FakeLlamaServer, FakeTask
 
 HIDDEN = StepModel(
     prefill_batch_overhead_ms=20.0,

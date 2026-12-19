@@ -1,9 +1,9 @@
-"""Build the library's wheel and check it as a user gets it: it holds the library
-and no tests, needs no other package, and, installed into an environment of its
-own, imports every module but the server's and serves a short workload through
-Delivery and Lease; with its sglang extra, it imports SGLang's parts too, with its
-calibrate extra, calibration, and with its server extra, the server, whose two
-commands then start. Given a directory, it leaves the wheel it checked there.
+"""Build the wheel and test it in a clean environment.
+
+Check that the wheel excludes tests and examples and has no required dependencies.
+Run a short workload through Delivery and Lease, then install each extra and
+check its imports. The server extra also runs both commands with --help.
+An optional directory keeps a copy of the verified wheel.
 
     uv run --locked python scripts/check_wheel.py [directory]
 """
@@ -56,11 +56,13 @@ def main() -> None:
         work = Path(folder)
         # A clean copy, so the build neither reuses nor leaves files in the checkout.
         source = work / "source"
-        shutil.copytree(
-            ROOT / "llm_nimbus",
-            source / "llm_nimbus",
-            ignore=shutil.ignore_patterns("__pycache__"),
-        )
+        # Include tests and examples so the check catches accidental packaging.
+        for directory in ("llm_nimbus", "tests", "examples"):
+            shutil.copytree(
+                ROOT / directory,
+                source / directory,
+                ignore=shutil.ignore_patterns("__pycache__"),
+            )
         # With the files the metadata may name, where the repository has them.
         for name in ("pyproject.toml", "README.md", "LICENSE"):
             if (ROOT / name).is_file():
@@ -75,10 +77,13 @@ def main() -> None:
                 for line in archive.read(metadata).decode().splitlines()
                 if line.startswith("Requires-Dist:") and "extra ==" not in line
             ]
+        info_dir = metadata.removesuffix("METADATA")
         stray = [
             name
             for name in names
-            if not name.startswith(("llm_nimbus/", "llm_nimbus-")) or "/tests/" in name
+            if not name.startswith(("llm_nimbus/", info_dir))
+            or "/tests/" in name
+            or "/examples/" in name
         ]
         if stray or requires or "llm_nimbus/py.typed" not in names:
             sys.exit(f"the wheel holds {stray}, requires {requires}, of {names}")
@@ -96,9 +101,7 @@ def main() -> None:
         run("uv", "pip", "install", "--quiet", "--python", python, str(wheel), cwd=work)
         # The suites' small profile, written from the checkout: the wheel holds
         # no tests and no profiles.
-        fixture = (
-            "from llm_nimbus.tests.fixtures import PROFILE; print(PROFILE.to_json())"
-        )
+        fixture = "from tests.fixtures import PROFILE; print(PROFILE.to_json())"
         profile = work / "profile.json"
         profile.write_text(run(sys.executable, "-c", fixture, cwd=ROOT))
         version, path = run(python, "-I", "-c", PROBE, str(profile), cwd=work).split()

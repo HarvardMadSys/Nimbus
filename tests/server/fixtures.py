@@ -13,7 +13,7 @@ from llm_nimbus.server.engines import Sglang
 from llm_nimbus.server.service import Service
 from llm_nimbus.server.telemetry import Telemetry
 from llm_nimbus.server.upstream import Upstream
-from llm_nimbus.tests.fixtures import PROFILE
+from tests.fixtures import PROFILE
 
 ENGINE_INFO = {
     "stream_interval": 1,

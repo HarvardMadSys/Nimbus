@@ -23,7 +23,7 @@ from llm_nimbus.router import (
     Step,
     Timer,
 )
-from llm_nimbus.tests.fixtures import PROFILE
+from tests.fixtures import PROFILE
 
 # A 100-token prompt arriving at 0 ms has its deadline at 500 ms, its cutoff at
 # 170 ms, past the provider's 300 ms line and 30 ms margin, and its latest local

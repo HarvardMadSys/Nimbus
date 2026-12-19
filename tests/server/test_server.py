@@ -41,7 +41,9 @@ from llm_nimbus.server.engines import Engine, LlamaCpp, Sglang
 from llm_nimbus.server.service import SIM_FIELD, Service, create_app, start_task
 from llm_nimbus.server.sockets import bind_unix_socket
 from llm_nimbus.server.telemetry import Telemetry
-from llm_nimbus.server.tests.fixtures import (
+from llm_nimbus.server.tokenizer import Tokenizer
+from llm_nimbus.server.upstream import Chunk, Upstream
+from tests.server.fixtures import (
     COMPLETION_EVENTS,
     ENGINE_INFO,
     PROFILE,
@@ -52,9 +54,7 @@ from llm_nimbus.server.tests.fixtures import (
     service_for,
     sse,
 )
-from llm_nimbus.server.tests.llama_server import N_BATCH, FakeLlamaServer
-from llm_nimbus.server.tokenizer import Tokenizer
-from llm_nimbus.server.upstream import Chunk, Upstream
+from tests.server.llama_server import N_BATCH, FakeLlamaServer
 
 
 class SlowTokenizer(StubTokenizer):

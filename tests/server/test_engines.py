@@ -33,14 +33,14 @@ from llm_nimbus.engines.sglang_events import (
 )
 from llm_nimbus.server.engines import Engine, LlamaCpp, Sglang, Slot
 from llm_nimbus.server.service import create_app
-from llm_nimbus.server.tests.fixtures import (
+from llm_nimbus.server.upstream import Upstream
+from tests.server.fixtures import (
     ENGINE_INFO,
     PROFILE,
     mock_client,
     service_for,
 )
-from llm_nimbus.server.tests.llama_server import FakeLlamaServer
-from llm_nimbus.server.upstream import Upstream
+from tests.server.llama_server import FakeLlamaServer
 
 # For the engines' methods that never reach the engine.
 UPSTREAM = Upstream("http://engine")

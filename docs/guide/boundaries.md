@@ -4,6 +4,16 @@
 and deterministic. This page states what the library does **not** do and what
 any host embedding it must provide.
 
+## Choose an integration
+
+| Where Nimbus runs | Entry point | What the caller does |
+| --- | --- | --- |
+| In a gateway or an engine's HTTP server | [`Nimbus.lease()`](../reference/api.md) | Dispatch on the selected route and report new tokens from each chunk. |
+| In a host with its own clock and timers | [`Delivery`](../reference/api.md) | Supply timestamps, advance timers, and apply dispatches. |
+| In a separate process | [Streaming HTTP](server.md#gateway-http-contract) | Relay the local stream or call the provider on an explicit `409 nimbus_declined`. |
+
+The gateway or application keeps the provider credentials in all three cases.
+
 ## What `llm_nimbus` does not do
 
 - **No network transport or provider calls.** The base library never opens

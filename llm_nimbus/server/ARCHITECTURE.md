@@ -105,7 +105,6 @@ llm_nimbus/         the library the router decides with, on the standard library
   calibrate.py      calibration, in the calibrate extra: the sweep, the fits, the margins, and the validation, through the engine its host gives it
   engines/          SGLang's parts, in the sglang extra: its settings read back, contract checks, cache mirror (sglang.py), and event subscriber (sglang_events.py)
   engine_model.py   an engine modeled on the profile's step model, on a scripted clock
-  tests/            the Router's, the delivery layer's, and the policies' suites, and the profile they share
   server/           the router as a process, in the server extra
     __main__.py     python -m llm_nimbus.server: the command line and startup
     calibrate.py    python -m llm_nimbus.server.calibrate: gives the library's calibration the engine as the router reaches it
@@ -115,7 +114,10 @@ llm_nimbus/         the library the router decides with, on the standard library
     engines.py      each engine's limits, contract check, load, and slots, and SGLang's HTTP calls and aborts
     upstream.py     the upstream to the engine, on keep-alive connections of its own
     telemetry.py    the per-request record, its writer, and its latency readings
-    tests/          unittest suites, and what they share: fixtures.py, llama_server.py
+tests/
+  fixtures.py       the profile shared by both suites
+  core/             Router, driver, delivery, and policy tests
+  server/           server tests, mock transports, and a fake llama-server
 ```
 
 `Service` in `service.py` owns the engine, its upstream, and the driver,
@@ -392,10 +394,10 @@ README.md Section 5.1 says how to run it.
 ## 7. Tests
 
 The suites run without a GPU or a network (README.md Section 7). The Router and the policies run on scripted events under a virtual
-clock, in the library's suites (`llm_nimbus/tests/`), and fakes stand in for
+clock, in the library's suites (`tests/core/`), and fakes stand in for
 everything else: the library's `engine_model.py` is an engine of either kind
 modeled on the profile's step model, `llama_server.py` a fake llama-server on a
 virtual clock, with its slots, passes in slot order, prompt reuse, and
-checkpoints, and `fixtures.py` mock transports and a service wired to a mock
+checkpoints, and `tests/server/fixtures.py` mock transports and a service wired to a mock
 engine, on the library's small profile. Each `test_*.py` file's
 docstring says what its suite covers.

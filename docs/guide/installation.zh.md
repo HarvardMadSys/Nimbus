@@ -77,9 +77,9 @@ cd Nimbus
 uv sync --locked
 uv run --locked ruff check .
 uv run --locked ruff format --check .
-uv run --locked python -m unittest discover -s llm_nimbus/tests -t .
-uv run --locked python -m unittest discover -s llm_nimbus/server/tests -t .
+uv run --locked python -m unittest discover -s tests -t .
 uv run --locked python examples/basic.py
+uv run --locked python examples/gateway.py
 uv run --locked python scripts/check_wheel.py
 ```
 

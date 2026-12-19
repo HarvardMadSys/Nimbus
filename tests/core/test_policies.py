@@ -25,7 +25,7 @@ from llm_nimbus.router import (
     Step,
     Timer,
 )
-from llm_nimbus.tests.fixtures import PROFILE
+from tests.fixtures import PROFILE
 
 SLOW = replace(PROFILE, step=replace(PROFILE.step, prefill_token_work_ms=1.0))
 # Prefill at 1 ms a token, 5 ms decode steps, a 100 ms TTFT and 20 ms TPOT, and a

@@ -398,8 +398,8 @@ tokens that the engine served.
 
 ## 7. Tests
 
-`python -m unittest discover -s llm_nimbus/server/tests -t .` runs the server's
+`python -m unittest discover -s tests/server -t .` runs the server's
 suite without a GPU or a network, and
-`python -m unittest discover -s llm_nimbus/tests -t .` the library's, which
+`python -m unittest discover -s tests/core -t .` the library's, which
 tests the Router and the policies. ARCHITECTURE.md Section 7 says how the suites
 are built, and each suite's docstring what it covers.

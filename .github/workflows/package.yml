@@ -27,11 +27,13 @@ jobs:
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
       - name: The library's suite
-        run: uv run --locked python -m unittest discover -s llm_nimbus/tests -t .
+        run: uv run --locked python -m unittest discover -s tests/core -t .
       - name: The server's suite
-        run: uv run --locked python -m unittest discover -s llm_nimbus/server/tests -t .
-      - name: Run the public example
-        run: uv run --locked python examples/basic.py
+        run: uv run --locked python -m unittest discover -s tests/server -t .
+      - name: Run the offline examples
+        run: |
+          uv run --locked python -m examples.basic
+          uv run --locked python -m examples.gateway
 
   wheel:
     needs: quality
@@ -52,9 +54,11 @@ jobs:
         run: python scripts/check_wheel.py dist
       - run: python -m pip install --force-reinstall --no-deps dist/*.whl
       - run: python -m pip check
-      - name: Run the public example against the installed wheel
+      - name: Run the offline examples against the installed wheel
         working-directory: /tmp
-        run: python "$GITHUB_WORKSPACE/examples/basic.py"
+        run: |
+          python "$GITHUB_WORKSPACE/examples/basic.py"
+          python "$GITHUB_WORKSPACE/examples/gateway.py"
       - name: Installed-wheel smoke test outside the checkout
         working-directory: /tmp
         run: |

@@ -43,15 +43,15 @@ ready to run, the process in `server/`.
 - `engine_model.py`: an engine modeled on a profile's step model, with the
   Router in front of it through the delivery layer on a scripted clock, which
   tests run in place of a real engine.
-- `tests/`: the Router's, the delivery layer's, and the policies' suites, and
-  the small profile they share. From the repository's root,
-  `python -m unittest discover -s llm_nimbus/tests -t .` runs them.
 - `server/`: a host of the library, in the server extra, and no part of what the
   rest imports: one process in front of an engine, SGLang or llama.cpp, that
   serves an OpenAI-compatible endpoint, streams what the engine takes, and
   declines the rest back to its caller, which owns the remote route.
   [server/README.md](server/README.md) says how to run it, and
   [server/ARCHITECTURE.md](server/ARCHITECTURE.md) how it works.
+
+Run the [core tests](../tests/core/) from the repository root with
+`python -m unittest discover -s tests/core -t .`.
 
 ## 2. The driver
 

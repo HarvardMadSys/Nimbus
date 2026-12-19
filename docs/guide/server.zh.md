@@ -80,7 +80,7 @@ socket；进程崩溃后残留的 socket 需在重启前手动清理。
     `llama-server` 的 chat 接口不接受 token ids，会自己再渲染一遍对话，由启动探针检查它的
     prompt token 数与 Nimbus 一致。
 
-## 与上游网关的 HTTP 协议契约
+## 与上游网关的 HTTP 协议契约 { #gateway-http-contract }
 
 暴露接口：
 

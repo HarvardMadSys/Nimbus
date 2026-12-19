@@ -22,7 +22,7 @@ from llm_nimbus.router import (
     Step,
     Timer,
 )
-from llm_nimbus.tests.fixtures import PROFILE
+from tests.fixtures import PROFILE
 
 
 def router(policy_name: str, profile: Profile = PROFILE) -> Router:
