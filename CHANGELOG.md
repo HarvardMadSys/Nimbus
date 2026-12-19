@@ -3,7 +3,7 @@
 The llm-nimbus distribution: the library in `llm_nimbus/`, and in its server
 extra the router as a process, `llm_nimbus/server/`.
 
-## 0.1.0, unreleased
+## 0.1.0, 2026-12-19
 
 - The decision core: the profile, the sans-I/O Router, what the SLO-aware
   policies share, and the six policies.
