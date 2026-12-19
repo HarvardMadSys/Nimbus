@@ -38,7 +38,7 @@ security vulnerabilities; report them privately via
 
 ### Reproduce a routing decision
 
-For routing issues, adapt [examples/basic.py](examples/basic.py). Replace
+For routing issues, adapt [examples/simulation.py](examples/simulation.py). Replace
 `WORKLOAD` with a few requests that reproduce the problem. Each row gives the
 arrival time in milliseconds, request ID, prompt token count, and output token
 count.
@@ -47,7 +47,7 @@ Run the example from the repository root with Python 3.11–3.14. It needs no
 GPU, model weights, or provider credentials:
 
 ```bash
-python -m examples.basic
+python -m examples.simulation
 ```
 
 In the issue, share the workload, policy, and relevant `Profile` settings (such

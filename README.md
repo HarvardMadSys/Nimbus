@@ -25,8 +25,9 @@ reduce remote API costs while meeting your targets for time to first token
 
 ![Nimbus routes requests to a local engine or a remote provider. It can run as a standalone server, in a gateway, or in the local engine’s HTTP server.](https://raw.githubusercontent.com/HarvardMadSys/Nimbus/main/docs/assets/nimbus-admission.svg)
 
-Run Nimbus as a [standalone HTTP server](#run-the-http-server) or embed the
-Python library in your gateway or your local engine’s HTTP server.
+[Deploy the standalone server](#deploy-with-sglang-or-llamacpp) beside an
+existing SGLang or llama.cpp engine, or [embed the Python library](#embed-the-python-library)
+in your gateway or your local engine’s HTTP server.
 Your application manages provider credentials and sends offloaded requests.
 
 ## Installation
@@ -39,24 +40,47 @@ python -m pip install llm-nimbus
 
 ## Quickstart
 
-To try Nimbus without a running engine, [run the offline examples](#try-it-without-a-gpu).
+Run [simulation.py](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/simulation.py)
+without a GPU, model weights or API keys. The examples run from the repository root.
 
-In an asyncio gateway, call `start_driver` once per engine on the running event
-loop. Share the driver across requests. Use a [calibrated profile](https://harvardmadsys.github.io/Nimbus/guide/calibration/)
-with your [latency targets and provider settings](https://harvardmadsys.github.io/Nimbus/guide/calibration/#filling-in-slos-and-provider-defaults).
+```bash
+git clone --depth 1 https://github.com/HarvardMadSys/Nimbus.git
+cd Nimbus
+python -m examples.simulation
+```
+
+The simulation replays the same 12 requests under first-come, first-served
+(FCFS) and Certified Commitment. Compare the route for each request and
+the time to first token for requests served locally.
+
+## Deploy with SGLang or llama.cpp
+
+If you already run SGLang or llama.cpp, deploy `llm_nimbus.server` on the same
+host—no changes to the engine are needed. The admission server reads the
+engine's limits, loads a matching tokenizer and tracks cached prefixes.
+
+| Integration | When to use |
+| --- | --- |
+| [HybridInference](https://www.hybridinference.org/tutorial/) | Deploy a complete gateway with local inference and cloud overflow. |
+| [Standalone HTTP](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/standalone.py) | Connect your application to Nimbus over HTTP (`409 nimbus_declined` on overflow). |
+| [SGLang admission leases](https://harvardmadsys.github.io/Nimbus/guide/server/#streaming-directly-from-sglang) | Request admission over a Unix socket (`--lease-socket PATH`) and stream directly from SGLang over HTTP. |
+
+Follow the steps at the top of [standalone.py](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/standalone.py)
+to launch SGLang, calibrate a profile and start `llm_nimbus.server`. For SGLang
+admission leases, install from this checkout with `python -m pip install '.[server]'`.
+
+## Embed the Python library
+
+If you are building a custom gateway or modifying an inference engine's HTTP
+server, embed the zero-dependency `llm_nimbus` library directly in-process.
+Nimbus ships no engine-internal patch; your host supplies [exact token counts,
+cache-hit estimates and streaming I/O](https://harvardmadsys.github.io/Nimbus/guide/boundaries/).
+
+Share one `Nimbus` instance per engine on an asyncio loop using a
+[calibrated profile](https://harvardmadsys.github.io/Nimbus/guide/calibration/).
+Entering `nimbus.lease()` waits for a route and a dispatch time:
 
 ```python
-import asyncio
-from pathlib import Path
-
-from llm_nimbus import Nimbus, Profile
-
-
-def start_driver(path):
-    profile = Profile.read(Path(path))
-    return Nimbus(profile, "certified_commit", loop=asyncio.get_running_loop())
-
-
 async def serve(nimbus, request_id, prompt_ids, request, engine, provider, relay):
     async with nimbus.lease(request_id, prompt_tokens=len(prompt_ids)) as lease:
         if lease.route == "local":
@@ -70,50 +94,18 @@ async def serve(nimbus, request_id, prompt_ids, request, engine, provider, relay
     return lease.summary
 ```
 
-Entering the lease waits for Nimbus to choose a route and a dispatch time.
-Your gateway supplies the tokenized prompt, both streaming clients and `relay`.
-On either route, pass the number of **new tokens** in each chunk to
-`lease.tokens`. After the last request finishes, call `nimbus.close()`.
+Report the number of **new tokens** in each chunk on either route. Both
+in-process examples use synthetic streams so you can run them offline and watch
+how a prompt exceeding the local slot limit is handled:
 
-### Try it without a GPU
-
-The [offline example](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/basic.py)
-runs the same 12 requests through two scheduling policies and prints each
-routing decision. It needs no model weights, API keys or additional packages.
+| Where Nimbus runs | Example | Who handles overflow? |
+| --- | --- | --- |
+| Inside a gateway | [gateway.py](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/gateway.py) | The gateway opens the remote stream itself. |
+| Inside an engine’s HTTP server | [engine.py](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/engine.py) | The engine returns `409 nimbus_declined` before generation; the upstream gateway calls the provider. |
 
 ```bash
-git clone --depth 1 https://github.com/HarvardMadSys/Nimbus.git
-cd Nimbus
-python -m examples.basic
 python -m examples.gateway
-```
-
-The [asyncio gateway](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/gateway.py)
-shares one Nimbus driver across two requests. It uses simulated streams to
-show how to report token counts on both routes.
-
-### Run the HTTP server
-
-Run one Nimbus server alongside each SGLang or llama.cpp engine. The server
-streams local responses back to your gateway. Forward the original request
-to the provider only on **HTTP 409** with error type `nimbus_declined`.
-
-```bash
-python -m pip install 'llm-nimbus[server]'
-```
-
-[Launch the engine](https://harvardmadsys.github.io/Nimbus/guide/server/#engine-launch-requirements),
-[calibrate its profile](https://harvardmadsys.github.io/Nimbus/guide/calibration/)
-and [start the server](https://harvardmadsys.github.io/Nimbus/guide/server/#starting-the-server).
-Send streaming OpenAI-compatible requests with the
-[gateway headers](https://harvardmadsys.github.io/Nimbus/guide/server/#request-headers).
-
-The [HTTP client example](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/server.py)
-streams the reply and keeps provider credentials on the remote client.
-Set `PROVIDER_API_KEY` and use a model served by both endpoints.
-
-```bash
-python -m examples.server --model MODEL --provider https://provider.example/v1
+python -m examples.engine
 ```
 
 ## Documentation
@@ -122,7 +114,7 @@ python -m examples.server --model MODEL --provider https://provider.example/v1
 | --- | --- |
 | [Installation](https://harvardmadsys.github.io/Nimbus/guide/installation/) | Python versions, optional dependencies and setup checks |
 | [Gateway integration](https://harvardmadsys.github.io/Nimbus/guide/boundaries/) | Token counts, stream events and engine ownership |
-| [HTTP server](https://harvardmadsys.github.io/Nimbus/guide/server/) | SGLang and llama.cpp setup, request headers and responses |
+| [Admission server](https://harvardmadsys.github.io/Nimbus/guide/server/) | SGLang and llama.cpp setup, HTTP requests and SGLang leases |
 | [Calibration](https://harvardmadsys.github.io/Nimbus/guide/calibration/) | Engine timing, latency targets and provider settings |
 | [Core concepts](https://harvardmadsys.github.io/Nimbus/guide/concepts/) | Scheduling policies, remote cutoffs and certified commitment |
 | [Python API](https://harvardmadsys.github.io/Nimbus/reference/api/) | Asyncio leases, callbacks and the Sans-I/O driver |

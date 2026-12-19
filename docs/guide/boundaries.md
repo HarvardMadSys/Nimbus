@@ -8,20 +8,23 @@ any host embedding it must provide.
 
 | Where Nimbus runs | Entry point | What the caller does |
 | --- | --- | --- |
-| In a gateway or an engine's HTTP server | [`Nimbus.lease()`](../reference/api.md) | Dispatch on the selected route and report new tokens from each chunk. |
+| In a gateway | [`Nimbus.lease()`](../reference/api.md) | Stream from the selected backend and report new tokens from each chunk. |
+| In an engine's HTTP server | [`Nimbus.lease()`](../reference/api.md) | Generate locally and report tokens, or return `409 nimbus_declined` to the gateway before generation. |
 | In a host with its own clock and timers | [`Delivery`](../reference/api.md) | Supply timestamps, advance timers, and apply dispatches. |
-| In a separate process | [Streaming HTTP](server.md#gateway-http-contract) | Relay the local stream or call the provider on an explicit `409 nimbus_declined`. |
+| Separate server (HTTP) | [Streaming HTTP](server.md#gateway-http-contract) | Read the local stream from Nimbus. Call the provider only on `409 nimbus_declined`. |
+| Separate server (Unix socket, SGLang only) | [`LeaseClient.acquire()`](server.md#streaming-directly-from-sglang) | Ask Nimbus for admission from a gateway on the same host, then stream directly from SGLang and report new tokens with `lease.observe(count)`. |
 
-The gateway or application keeps the provider credentials in all three cases.
+The gateway or application keeps the provider credentials in every case.
+With `LeaseClient`, only a `DeclinedFrame` tells the gateway to call the
+provider. Handle an `AcquireError` as a request error.
 
 ## What `llm_nimbus` does not do
 
 - **No network transport or provider calls.** The base library never opens
   sockets, reads API keys, sends HTTP requests, or parses SSE streams. Even the
-  optional `llm_nimbus.server` extra calls no provider: it talks to the local
-  engine, loads the model's tokenizer and chat template with `transformers`
-  from the Hugging Face name or local path in the profile's `name`, and
-  declines overflow back to the caller (`HTTP 409`).
+  optional `llm_nimbus.server` talks only to the local engine. It loads the
+  tokenizer and chat template with `transformers` from the Hugging Face name
+  or local path in the profile's `name` and returns declines to the caller.
 - **No tokenization or chat templating.** The core library takes exact integer
   token counts, never raw messages or text.
 - **No engine internals modification.** Nimbus is a request-level scheduler
@@ -43,8 +46,9 @@ must:
 2. **Cached prefix length** (`cached_tokens`, or `0` conservatively) at arrival,
    plus `cache_lost(...)` updates whenever a waiting request's cached prefix
    shrinks.
-3. **Report output on both routes.** With `Lease`, call `lease.tokens(count)`
-   for each local or remote chunk. Context exit settles the request. Callback
+3. **Report the tokens you serve.** With `Lease`, call `lease.tokens(count)`
+   for each local or remote chunk. An engine that declines a request leaves the
+   lease without reporting tokens. Context exit settles the request. Callback
    and `Delivery` hosts must [report stream events](../reference/api.md) and
    call `settle` or `release` when the request ends.
 4. **Exclusive engine ownership, colocated on the engine's host**—no other
