@@ -14,13 +14,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import socket
 import sys
 import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, ClassVar
 
+import httpx
+import msgspec
 import orjson
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -29,7 +34,8 @@ from jinja2 import TemplateError
 from llm_nimbus.driver import Nimbus
 from llm_nimbus.profile import Profile
 from llm_nimbus.router import Route
-from llm_nimbus.server.engines import Engine
+from llm_nimbus.server.engines import Engine, Sglang
+from llm_nimbus.server.leases import Acquire, LeaseEntry, LeaseServer
 from llm_nimbus.server.telemetry import Record, Telemetry
 from llm_nimbus.server.tokenizer import (
     Tokenizer,
@@ -234,6 +240,10 @@ class Live:
     remote_ttft_ms: float | None = None
     admission: AdmissionBox | None = None
 
+    @property
+    def cached_tokens_reported(self) -> int | None:
+        return self.usage.cached_tokens if self.usage else None
+
     def mark_sent(self, now_ms: float) -> None:
         self.sent_ms = now_ms
 
@@ -275,6 +285,7 @@ class Service:
     # while a request one of them lost stays lost.
     LOAD_TOLERANCE = 3
     LOAD_POLLS = 40
+    FLUSH_TIMEOUT_S = 10.0
 
     def __init__(
         self,
@@ -286,6 +297,8 @@ class Service:
         policy: str,
         model: str,
         poll_interval_s: float,
+        lease_socket: Path | str | socket.socket | None = None,
+        lease_idle_timeout_s: float = 300.0,
     ) -> None:
         self.profile = profile
         self.policy = policy
@@ -311,6 +324,17 @@ class Service:
         self.tokenizer = tokenizer
         self.telemetry = telemetry
         self.live: dict[str, Live] = {}
+        self.lease_socket = lease_socket
+        self.lease_idle_timeout_s = lease_idle_timeout_s
+        self._check_leases()
+        self.boot_id = uuid.uuid4().hex
+        self.lease_server: LeaseServer | None = None
+        self.leases: dict[str, LeaseEntry] = {}
+        self.stopping = False
+        self.flush_timeout_s = self.FLUSH_TIMEOUT_S
+        self.flush_task: asyncio.Task[bool] | None = None
+        self.flush_done = asyncio.Event()
+        self.flush_done.set()
         self.connections_handle: asyncio.Handle | None = None
         self.counter = 0
         self.poll_task: asyncio.Task | None = None
@@ -354,8 +378,27 @@ class Service:
     def now_ms(self) -> float:
         return self.loop.time() * 1_000.0
 
+    def _check_leases(self) -> None:
+        if self.lease_socket is not None and not isinstance(self.engine, Sglang):
+            raise ValueError("--lease-socket is only for --engine sglang")
+        if not 0 <= self.lease_idle_timeout_s < math.inf:
+            raise ValueError("--lease-idle-timeout must be finite and nonnegative")
+
     async def start(self) -> None:
         self.loop = asyncio.get_running_loop()
+        try:
+            self._check_leases()
+            if self.lease_socket is not None:
+                self.lease_server = LeaseServer(self)
+                self.lease_server.bind()
+            await self._start_engine()
+            if self.lease_server is not None:
+                await self.lease_server.start()
+        except BaseException:
+            await self.stop()
+            raise
+
+    async def _start_engine(self) -> None:
         self.local.clock = self.loop.time
         info = await self.engine.info()
         self.profile = self.engine.read_back(info, self.profile)
@@ -526,8 +569,17 @@ class Service:
         log.info("tokenizer parity: %d probes agree with the engine", agreed)
 
     async def stop(self) -> None:
+        self.stopping = True
+        if self.flush_task is not None:
+            self.flush_task.cancel()
+            await asyncio.gather(self.flush_task, return_exceptions=True)
+        self.driver.close()
+        if self.lease_server is not None:
+            await self.lease_server.stop()
+            self.lease_server = None
         if self.poll_task is not None:
             self.poll_task.cancel()
+            await asyncio.gather(self.poll_task, return_exceptions=True)
         if self.connections_handle is not None:
             self.connections_handle.cancel()
         streams = []
@@ -536,14 +588,131 @@ class Service:
                 self._stop_stream(request_id, live)
                 streams.append(live.task)
         await asyncio.gather(*streams, return_exceptions=True)
+        # Settle completed streams at shutdown time, without firing cutoffs.
+        self.driver.flush()
+        for request_id, live in list(self.live.items()):
+            self.engine.release(request_id)
+            self.driver.cancel(request_id)
+            self._record(request_id, live, ended="cancelled")
+            live.queue.put_nowait(None)
         # The engine sends its aborts before the client closes.
         await self.engine.stop()
         await self.local.aclose()
-        # Nothing the driver holds fires once the telemetry is closed.
-        self.driver.close()
         self.telemetry.close()
 
     # Requests ------------------------------------------------------------------
+
+    async def wait_for_flush(self) -> None:
+        """A second flush can start before the first one's waiters resume."""
+        while self.flush_task is not None:
+            await self.flush_done.wait()
+
+    def next_request_id(self) -> str:
+        """HTTP streams and leases share the driver's request ids."""
+        self.counter += 1
+        return f"r{self.counter}"
+
+    def remote_ttft(
+        self,
+        prompt_tokens: int,
+        remote_ms: float | None,
+        fixed_ms: float | None,
+        per_token_ms: float | None,
+    ) -> float | None:
+        """The caller's latency at the exact prompt length, inf for no remote
+        route, or None to use the profile's provider line."""
+        for name, value, top in (
+            (REMOTE_TTFT_HEADER, remote_ms, math.inf),
+            (REMOTE_TTFT_FIXED_HEADER, fixed_ms, sys.float_info.max),
+            (REMOTE_TTFT_PER_TOKEN_HEADER, per_token_ms, sys.float_info.max),
+        ):
+            if value is not None and not 0 <= value <= top:
+                raise ValueError(f"{name} must be milliseconds")
+        if fixed_ms is None and per_token_ms is None:
+            if remote_ms is None:
+                provider = self.profile.provider
+                if not (provider.ttft_fixed_ms or provider.ttft_per_input_token_ms):
+                    raise ValueError(
+                        f"send {REMOTE_TTFT_HEADER}: the profile gives the provider "
+                        "no latency line to place the cutoff with"
+                    )
+            return remote_ms
+        if fixed_ms is None or per_token_ms is None:
+            raise ValueError(
+                f"{REMOTE_TTFT_FIXED_HEADER} and {REMOTE_TTFT_PER_TOKEN_HEADER} "
+                "come together"
+            )
+        if remote_ms == math.inf:
+            return remote_ms
+        return fixed_ms + per_token_ms * prompt_tokens
+
+    async def prepare_lease(
+        self, request: Acquire
+    ) -> tuple[int, list[int], float | None]:
+        """The prompt length, the ids the engine can claim and the caller's
+        latency. A caller that counts an image gives only the ids before it."""
+        forms = (request.ids, request.prompt_tokens, request.prompt, request.messages)
+        if sum(form is not None for form in forms) != 1:
+            raise ValueError(
+                "give exactly one of ids, prompt_tokens, prompt or messages"
+            )
+        if request.prefix_ids is not None and request.prompt_tokens is None:
+            raise ValueError("prefix_ids needs prompt_tokens")
+        if request.max_tokens is not None and request.max_tokens < 1:
+            raise ValueError("max_tokens must be positive")
+        body = msgspec.structs.asdict(request)
+        if problem := sim_problem(body):
+            raise ValueError(problem)
+        if request.ids is not None or request.prompt_tokens is not None:
+            ids = request.ids if request.ids is not None else request.prefix_ids or []
+            if any(t < 0 or t >= 2**64 for t in ids):
+                raise ValueError("token ids must be unsigned 64-bit integers")
+        elif request.prompt is not None:
+            if self.tokenizer is None:
+                raise RuntimeError("no tokenizer loaded")
+            ids = await self.loop.run_in_executor(
+                None, self.tokenizer.text_ids, request.prompt
+            )
+        else:
+            if not request.messages:
+                raise ValueError("messages must be a nonempty list")
+            if non_text_parts(request.messages):
+                raise ValueError(
+                    "for non-text content send prompt_tokens and prefix_ids"
+                )
+            if self.tokenizer is None:
+                raise RuntimeError("no tokenizer loaded")
+            ids = await self.tokenize_chat(body)
+        prompt = (
+            request.prompt_tokens if request.prompt_tokens is not None else len(ids)
+        )
+        if len(ids) > prompt:
+            raise ValueError("prefix_ids cannot exceed prompt_tokens")
+        if prompt < 1:
+            raise ValueError("the prompt must have at least one token")
+        if problem := over_context(
+            prompt, request.max_tokens, self.profile.model_context
+        ):
+            raise ValueError(problem)
+        remote = self.remote_ttft(
+            prompt,
+            request.remote_ttft_ms,
+            request.remote_ttft_fixed_ms,
+            request.remote_ttft_per_token_ms,
+        )
+        return prompt, ids, remote
+
+    async def tokenize_chat(self, body: Mapping[str, Any]) -> list[int]:
+        """Render and count the conversation off the event loop."""
+        kwargs = template_kwargs(body)
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                None, self.chat_ids, body["messages"], kwargs, template_tools(body)
+            )
+        except (TemplateError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"the chat template refused the messages: {error}"
+            ) from error
 
     async def submit(
         self,
@@ -566,8 +735,12 @@ class Service:
         profile's provider line when not given. Its record carries caller_id,
         the caller's own id for it, remote_ttft_ms, and elapsed_ms, how long the
         caller said it held the request before received_ms."""
-        self.counter += 1
-        request_id = f"r{self.counter}"
+        if self.stopping:
+            return
+        await self.wait_for_flush()
+        if self.stopping:
+            return
+        request_id = self.next_request_id()
         live = Live(
             kind,
             body,
@@ -628,6 +801,19 @@ class Service:
     def _dispatch(self, request_id: str, route: Route) -> None:
         """Start the stream that serves a request the Router routed local
         (start_task), or decline one it routed remote."""
+        if self.stopping:
+            return
+        entry = self.leases.get(request_id)
+        if entry is not None:
+            if not entry.routed.done():
+                if route == "local":
+                    state = self.driver.requests[request_id]
+                    entry.dispatch_ms = state.dispatch_ms
+                    entry.decision = self.driver.decision(request_id)
+                    entry.cached_tokens_estimated = state.cached_tokens
+                    entry.acquired = start_task(self._acquire_lease(request_id, entry))
+                entry.routed.set_result(route)
+            return
         live = self.live.get(request_id)
         if live is None:
             return
@@ -642,6 +828,12 @@ class Service:
                 )
             live.task = start_task(self._stream_local(request_id, live))
             return
+        live.queue.put_nowait(self._decline(request_id, live))
+        live.queue.put_nowait(None)
+
+    def _decline(self, request_id: str, live: Live | LeaseEntry) -> Declined:
+        """End a remote request with no output and give its caller the reason
+        and the time left to send it on."""
         self.engine.release(request_id)
         state = self.driver.requests[request_id]
         decision = "declined_" + self.driver.decision(request_id).removeprefix(
@@ -654,30 +846,26 @@ class Service:
             state.prompt_tokens,
             decision,
         )
-        self._decline(request_id, live, decision)
-
-    def _decline(self, request_id: str, live: Live, decision: str) -> None:
-        """Hand a request the Router sent remote back to its caller, which owns the
-        remote route: it ends here as a remote request with no output, its caller
-        learns why and how much of its TTFT budget is left, and its record says
-        it was declined."""
-        left_ms = self.driver.requests[request_id].ttft_deadline_ms - self.now_ms()
+        left_ms = state.ttft_deadline_ms - self.now_ms()
         self.driver.remote_complete(request_id, 0)
-        live.queue.put_nowait(Declined(request_id, decision, left_ms))
-        live.queue.put_nowait(None)
         self._record(request_id, live, ended=decision)
+        return Declined(request_id, decision, left_ms)
 
     def _applied(self) -> None:
         # The pool follows the requests that may need connections, once everything
         # due now has been applied.
-        if self.connections_handle is None and self.loop is not None:
+        if (
+            not self.stopping
+            and self.connections_handle is None
+            and self.loop is not None
+        ):
             self.connections_handle = self.loop.call_soon(self.keep_connections)
 
     def _settled(self, request_ids: list[str]) -> None:
         """Record the local requests that completed at a boundary, once its intents
         are applied."""
         for request_id in request_ids:
-            live = self.live.get(request_id)
+            live = self.live.get(request_id) or self.leases.get(request_id)
             if live is not None:
                 self._record(request_id, live)
 
@@ -688,9 +876,9 @@ class Service:
         request the engine has room to start."""
         self.connections_handle = None
         waiting = dispatched = residents = 0
-        for state in self.driver.requests.values():
+        for request_id, state in self.driver.requests.items():
             if state.status == "waiting":
-                waiting += 1
+                waiting += request_id not in self.leases
             elif state.status == "dispatched":
                 dispatched += 1
             elif state.status == "resident":
@@ -719,6 +907,18 @@ class Service:
         for request_id, cached in self.engine.lost():
             self.driver.cache_lost(request_id, cached)
 
+    async def _acquire_lease(
+        self, request_id: str, entry: LeaseEntry
+    ) -> dict[str, Any]:
+        fields = await self.engine.acquire(
+            request_id,
+            entry.ids,
+            self._keeps_claim,
+            prompt_tokens=entry.prompt_tokens,
+        )
+        self._lose_caches()
+        return fields
+
     def _keeps_claim(self, request_id: str) -> bool:
         """Whether a claimed prefix should be the last to go: the router has sent
         its request already, or counts on it for a commitment."""
@@ -743,9 +943,10 @@ class Service:
                 self._relay(request_id, live, chunk)
                 produced = tokens_in(chunk, len(live.token_ms))
                 if produced:
-                    live.token_ms.extend([chunk.arrived_ms] * produced)
                     first = False
-                    self.driver.tokens(request_id, produced)
+                    live.token_ms = self.driver.tokens(
+                        request_id, produced, observed_ms=chunk.arrived_ms
+                    )
                 if chunk.usage is not None:
                     live.usage = chunk.usage
         except asyncio.CancelledError:
@@ -875,40 +1076,47 @@ class Service:
 
     # Telemetry -----------------------------------------------------------------
 
-    def _record(self, request_id: str, live: Live, ended: str | None = None) -> None:
+    def _record(
+        self, request_id: str, live: Live | LeaseEntry, ended: str | None = None
+    ) -> None:
         """Write the record of a request that has ended, from the summary the
         driver settles it with, which releases it."""
-        summary = self.driver.settle(request_id, live.token_ms, ended=ended)
+        summary = self.driver.settle(request_id, ended=ended)
         self.live.pop(request_id, None)
-        self.telemetry.write(
-            Record(
-                request_id=request_id,
-                session_id=summary.session_id,
-                policy=self.policy,
-                route=summary.route,
-                decision=summary.decision,
-                arrival_ms=summary.arrival_ms,
-                dispatch_ms=summary.dispatch_ms,
-                sent_ms=live.sent_ms,
-                first_token_ms=summary.first_token_ms,
-                completion_ms=summary.completion_ms,
-                prompt_tokens=summary.prompt_tokens,
-                cached_tokens_estimated=summary.cached_tokens
-                if summary.route == "local"
-                else 0,
-                cached_tokens_reported=live.usage.cached_tokens if live.usage else None,
-                output_tokens=summary.output_tokens,
-                ttft_deadline_ms=summary.ttft_deadline_ms,
-                cutoff_ms=summary.cutoff_ms,
-                ttft_miss=summary.ttft_miss,
-                tpot_miss=summary.tpot_miss,
-                tpot_overrun_ms=summary.tpot_overrun_ms,
-                caller_request_id=live.caller_id,
-                elapsed_ms=live.elapsed_ms,
-                remote_ttft_ms=live.remote_ttft_ms,
-                token_ms=list(live.token_ms),
-            )
+        self.leases.pop(request_id, None)
+        record = Record(
+            request_id=request_id,
+            session_id=summary.session_id,
+            policy=self.policy,
+            route=summary.route,
+            decision=summary.decision,
+            arrival_ms=summary.arrival_ms,
+            dispatch_ms=summary.dispatch_ms,
+            sent_ms=live.sent_ms,
+            first_token_ms=summary.first_token_ms,
+            completion_ms=summary.completion_ms,
+            prompt_tokens=summary.prompt_tokens,
+            cached_tokens_estimated=summary.cached_tokens
+            if summary.route == "local"
+            else 0,
+            cached_tokens_reported=live.cached_tokens_reported,
+            output_tokens=summary.output_tokens,
+            ttft_deadline_ms=summary.ttft_deadline_ms,
+            cutoff_ms=summary.cutoff_ms,
+            ttft_miss=summary.ttft_miss,
+            tpot_miss=summary.tpot_miss,
+            tpot_overrun_ms=summary.tpot_overrun_ms,
+            caller_request_id=live.caller_id[:CALLER_ID_LENGTH]
+            if live.caller_id
+            else None,
+            elapsed_ms=live.elapsed_ms,
+            remote_ttft_ms=live.remote_ttft_ms,
+            token_ms=list(live.token_ms),
         )
+        try:
+            self.telemetry.write(record)
+        except OSError:
+            log.exception("could not write telemetry for %s", request_id)
 
 
 # The app -----------------------------------------------------------------------------
@@ -944,64 +1152,31 @@ def create_app(service: Service) -> FastAPI:
     def session_of(header: str | None, body: Mapping[str, Any]) -> str | None:
         return header or body.get("session_id") or body.get("user")
 
-    def milliseconds_of(request: Request, header: str, top: float) -> float | None:
-        """A header's milliseconds, at least 0 and at most top, None when not sent."""
+    def milliseconds_of(request: Request, header: str) -> float | None:
         value = request.headers.get(header)
         if value is None:
             return None
         try:
-            given = float(value)
+            return float(value)
         except ValueError:
-            given = math.nan
-        if not 0 <= given <= top:
-            raise HTTPException(400, f"{header} must be milliseconds")
-        return given
+            return math.nan
 
     def remote_ttft_of(request: Request, prompt_tokens: int) -> float | None:
-        """The caller's remote first-token latency, in milliseconds, inf where it
-        has no remote route for the request; None without the headers, when the
-        profile's provider line counts, which the profile must then give. A caller
-        that counts the prompt only roughly gives the line its latency follows as
-        well, a fixed part and a time per prompt token, and the latency is then
-        that line at prompt_tokens, the prompt's exact count: the deadline comes
-        from the same count, so the cutoff falls the line and the margin before
-        it, whatever the caller's own count missed. A latency given as inf stays
-        inf: no line makes a remote route of none."""
-        remote_ms = milliseconds_of(request, REMOTE_TTFT_HEADER, math.inf)
-        top = sys.float_info.max
-        fixed_ms = milliseconds_of(request, REMOTE_TTFT_FIXED_HEADER, top)
-        per_token_ms = milliseconds_of(request, REMOTE_TTFT_PER_TOKEN_HEADER, top)
-        if fixed_ms is None and per_token_ms is None:
-            if remote_ms is None:
-                provider = service.profile.provider
-                if not (provider.ttft_fixed_ms or provider.ttft_per_input_token_ms):
-                    raise HTTPException(
-                        400,
-                        f"send {REMOTE_TTFT_HEADER}: the profile gives the provider "
-                        "no latency line to place the cutoff with",
-                    )
-            return remote_ms
-        if fixed_ms is None or per_token_ms is None:
-            raise HTTPException(
-                400,
-                f"{REMOTE_TTFT_FIXED_HEADER} and {REMOTE_TTFT_PER_TOKEN_HEADER} "
-                "come together",
+        try:
+            return service.remote_ttft(
+                prompt_tokens,
+                milliseconds_of(request, REMOTE_TTFT_HEADER),
+                milliseconds_of(request, REMOTE_TTFT_FIXED_HEADER),
+                milliseconds_of(request, REMOTE_TTFT_PER_TOKEN_HEADER),
             )
-        if remote_ms == math.inf:
-            return remote_ms
-        return fixed_ms + per_token_ms * prompt_tokens
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
 
     def elapsed_of(request: Request) -> float | None:
         """How long the caller says it held the request before it sent it, in
         milliseconds."""
-        value = request.headers.get(ELAPSED_HEADER)
-        if value is None:
-            return None
-        try:
-            elapsed_ms = float(value)
-        except ValueError:
-            elapsed_ms = math.nan
-        if not 0 <= elapsed_ms < math.inf:
+        elapsed_ms = milliseconds_of(request, ELAPSED_HEADER)
+        if elapsed_ms is not None and not 0 <= elapsed_ms < math.inf:
             raise HTTPException(400, f"{ELAPSED_HEADER} must be milliseconds")
         return elapsed_ms
 
@@ -1080,6 +1255,17 @@ def create_app(service: Service) -> FastAPI:
         if isinstance(first, Declined):
             await stream.aclose()
             return JSONResponse(first.body(), status_code=DECLINED_STATUS)
+        if first is None and box.local is None:
+            await stream.aclose()
+            return JSONResponse(
+                {
+                    "error": {
+                        "message": "the router is stopping",
+                        "type": "ServiceUnavailable",
+                    }
+                },
+                status_code=503,
+            )
 
         headers = {}
         if (admission := box.local) is not None:
@@ -1133,17 +1319,9 @@ def create_app(service: Service) -> FastAPI:
             raise HTTPException(500, "no tokenizer loaded")
         refused(unsupported(body, service.formats))
         try:
-            kwargs = template_kwargs(body)
-        except TypeError as error:
+            ids = await service.tokenize_chat(body)
+        except (TypeError, ValueError) as error:
             raise HTTPException(400, str(error)) from error
-        try:
-            ids = await asyncio.get_running_loop().run_in_executor(
-                None, service.chat_ids, messages, kwargs, template_tools(body)
-            )
-        except (TemplateError, TypeError, ValueError) as error:
-            raise HTTPException(
-                400, f"the chat template refused the messages: {error}"
-            ) from error
         return await stream_response(
             request, "chat", body, ids, x_session_id, received_ms
         )
@@ -1202,7 +1380,11 @@ def create_app(service: Service) -> FastAPI:
                 "committed_waiting": sum(1 for r in snapshot.waiting if r.committed),
                 "slo": asdict(service.profile.slo),
                 "provider_margin_ms": service.profile.provider.margin_ms,
-                "capabilities": {"flush": service.engine.can_flush},
+                "capabilities": {
+                    "flush": service.engine.can_flush,
+                    **({"leases": True} if service.lease_server else {}),
+                },
+                **({"leases": len(service.leases)} if service.lease_server else {}),
                 "cache_mirror": service.engine.cache_state(),
                 "engine_sync": {
                     "enabled": service.poll_interval_s > 0
@@ -1226,15 +1408,52 @@ def create_app(service: Service) -> FastAPI:
     async def flush() -> JSONResponse:
         """Empty the engine's cache and the router's mirror of it, while the router
         holds no request, so the next requests find nothing cached."""
-        if service.live:
-            reason = f"the router holds {len(service.live)} requests"
+        if service.flush_task is not None:
+            return JSONResponse(
+                {"flushed": False, "reason": "a cache flush is in progress"},
+                status_code=409,
+            )
+        held = len(service.live) + len(service.leases)
+        if held:
+            reason = f"the router holds {held} requests"
             return JSONResponse({"flushed": False, "reason": reason}, status_code=409)
+        service.flush_done.clear()
+
+        def finished(task: asyncio.Task) -> None:
+            service.flush_task = None
+            service.flush_done.set()
+            if not task.cancelled():
+                task.exception()
+
+        async def run_flush() -> bool:
+            async with asyncio.timeout(service.flush_timeout_s):
+                return await service.engine.flush()
+
+        service.flush_task = asyncio.create_task(run_flush())
+        service.flush_task.add_done_callback(finished)
         try:
-            flushed = await service.engine.flush()
+            flushed = await asyncio.shield(service.flush_task)
         except NotImplementedError as error:
             return JSONResponse(
                 {"flushed": False, "reason": str(error)}, status_code=501
             )
+        except TimeoutError:
+            reason = (
+                f"timed out waiting for the {service.engine.name} engine to flush "
+                "its cache"
+            )
+            return JSONResponse({"flushed": False, "reason": reason}, status_code=504)
+        except (httpx.HTTPError, OSError) as error:
+            return JSONResponse(
+                {"flushed": False, "reason": str(error)}, status_code=502
+            )
+        except asyncio.CancelledError:
+            if service.stopping:
+                return JSONResponse(
+                    {"flushed": False, "reason": "the router is stopping"},
+                    status_code=503,
+                )
+            raise
         if not flushed:
             reason = f"the {service.engine.name} engine refused to flush its cache"
             return JSONResponse({"flushed": False, "reason": reason}, status_code=502)

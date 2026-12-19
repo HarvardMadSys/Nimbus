@@ -3,6 +3,17 @@
 The llm-nimbus distribution: the library in `llm_nimbus/`, and in its server
 extra the router as a process, `llm_nimbus/server/`.
 
+## Unreleased
+
+- With `--engine sglang`, `--lease-socket` lets a gateway stream directly from
+  the engine and report progress over one Unix socket. Both Unix listeners
+  bind before startup checks and remove only the paths they still own.
+- The mirror accepts a known prefix with the full prompt count. Full prompts
+  update recurrent states at dispatch just as HTTP requests do.
+- HTTP and lease reports share `Delivery`'s observation times and SLO scoring.
+  A cancellation counts tokens still awaiting their boundary. `Nimbus.flush()`
+  delivers that boundary without advancing any timers.
+
 ## 0.1.0, 2026-12-19
 
 - The decision core: the profile, the sans-I/O Router, what the SLO-aware

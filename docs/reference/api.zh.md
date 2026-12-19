@@ -91,8 +91,10 @@ def start_callbacks(profile, handle_dispatch, handle_applied, handle_settled):
 `handle_dispatch(request_id, route)` 立即派发请求，`handle_applied()` 在本轮所有指令
 执行完后运行。对于本地请求，每次调用 `tokens` 报告新增 token 数，流结束时调用
 `complete`。等 `handle_settled(request_ids)` 通知完成后，逐个调用
-`settle(request_id, token_ms)` 获取摘要并释放请求。`token_ms` 按 token 顺序记录
-每个 token 到达的单调时钟时间（毫秒）。无需摘要时可改用 `release(request_id)`。
+`settle(request_id, token_ms)` 获取摘要并释放请求。省略 `token_ms` 时使用本地流
+已上报的 token 到达时间。延迟上报时，按 Nimbus 使用的单调时钟传入观察时间
+`observed_ms`（毫秒）。合并上报一段时间内的 token 时，用 `last_ms` 指定区间
+终点。无需摘要时可改用 `release(request_id)`。
 
 远端流首个 token 到达时调用 `remote_first_token`，结束时调用 `remote_complete`。
 `remote_complete` 或 `cancel` 返回后即可结算或释放请求。
@@ -100,10 +102,12 @@ def start_callbacks(profile, handle_dispatch, handle_applied, handle_settled):
 `Nimbus` 常用方法：
 
 - `arrive(request_id, prompt_tokens, *, session_id=None, max_new_tokens=None, cached_tokens=0, received_ms=None, output_limit=None, remote_ttft_ms=None, now_ms=None)`
-- `tokens(request_id, count)` / `complete(request_id, output_tokens)`
+- `tokens(request_id, count, *, observed_ms=None, last_ms=None) -> list[float]`
+- `complete(request_id, output_tokens, *, observed_ms=None)`
 - `remote_first_token(request_id)` / `remote_complete(request_id, output_tokens)`
-- `cache_lost(request_id, cached_tokens=0)` / `cancel(request_id)`
-- `settle(request_id, token_ms, *, ended=None) -> Summary`
+- `cache_lost(request_id, cached_tokens=0)` / `cancel(request_id, *, observed_ms=None)`
+- `flush()` 立即交付已收集的 token 边界，不推进定时器。
+- `settle(request_id, token_ms=None, *, ended=None) -> Summary`
 - `lease(request_id, prompt_tokens, **fields) -> Lease`（fields 即 `arrive` 的参数）与 `release(request_id)`
 - `decision(request_id) -> str`、`snapshot() -> Snapshot`、`requests`（只读映射）、`completed`、`close()`
 
@@ -151,4 +155,5 @@ wake_ms = delivery.next_wake_ms()
 
 - `python -m llm_nimbus.server`（`llm_nimbus.server.service`：`Service`、`create_app`、`Declined`）
 - `python -m llm_nimbus.server.calibrate`
+- `llm_nimbus.server.leases` 为 [SGLang 网关](../guide/server.md)提供 `LeaseClient`、`ClientLease`、`DeclinedFrame` 和 `AcquireError`。
 - `llm_nimbus.server.telemetry`：`Record`、`Telemetry`、`LatencyReadings`、`latency_readings`

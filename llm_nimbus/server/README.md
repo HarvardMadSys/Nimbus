@@ -19,7 +19,8 @@ The router aims to meet every request's SLOs, a deadline for the first token and
 a mean time per token after it, while leaving the provider as little as possible.
 It controls which requests the engine takes and when they are dispatched,
 observes the token streams it relays, and leaves batching, chunking, and memory
-to the engine, which it reaches through the OpenAI-compatible API.
+to the engine, which it reaches through the OpenAI-compatible API. With SGLang
+a gateway can also take a lease and stream directly from the engine (Section 6.6).
 
 The default policy is certified commitment. A request may stay local past its
 cutoff, the last moment the remote route could still meet its first-token
@@ -82,8 +83,9 @@ template, without weights, from the Hugging Face name or path in the profile's
 ## 4. Engine setup
 
 Launch the engine before the router, with the settings below for the workload it
-will serve, and let only the router send it requests, since plans count on the
-router being its one client (ARCHITECTURE.md Section 4). At startup the router
+will serve. Let only the router and callers holding a lease from it send requests.
+Plans count on the router admitting every request (ARCHITECTURE.md Section 4).
+At startup the router
 reads the engine's limits back over the profile's and checks its settings: it
 refuses to serve an engine that breaks the contract, logs a warning for a
 setting that costs accuracy or reuse, logs the workload with the KV pool,
@@ -295,13 +297,16 @@ curl -N http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 | `--kv-events-endpoint` | none | the `tcp://` or `ipc://` ZMQ endpoint for SGLang's cache events, in place of the one `/server_info` reports, such as `tcp://127.0.0.1:15557` or `tcp://host.docker.internal:5557`; a wildcard host resolves to `--engine-url`'s host (`--engine sglang` only; Section 4.1) |
 | `--policy` | `certified_commit` | the policy (Section 6.3) |
 | `--listen` | `127.0.0.1:8000` | `host:port`, bracketed IPv6 such as `[::1]:8000`, or a Unix socket such as `unix:///run/nimbus/router.sock` |
+| `--lease-socket` | none | a separate Unix socket path such as `/run/nimbus/leases.sock`, for `--engine sglang` only (Section 6.6) |
+| `--lease-idle-timeout` | `300` | seconds a grant may go without a report, or 0 to disable expiry |
 | `--telemetry` | none | the JSONL file for per-request records (Section 6.4) |
 | `--poll-interval` | `0.5` | seconds between the engine's load snapshots, checked against the router's state; 0 turns them off |
 | `--quiet-requests` | off | hide per-request log messages |
 
-For a Unix socket, the router creates missing parent directories and refuses
-to start if anything already occupies the path. On shutdown, including SIGTERM,
-it removes only its own socket. Have the deployment clean up any socket left
+The router binds both Unix sockets before probing the engine. It creates
+missing parent directories and refuses to start if either path is occupied.
+On shutdown, including SIGTERM, it removes a socket only if its device and
+inode still match. Have the deployment clean up any socket left
 in the runtime directory after a crash, once the old process has stopped.
 
 ### 6.2. API
@@ -314,7 +319,8 @@ The router serves streaming requests only, and refuses any other with a 400.
 - `GET /router/state` reports the clock, counts of resident, in-flight, waiting and completed requests, reserved KV and its capacity, both context lengths and the model. It also gives `engine`, `policy`, `max_running_requests`, `kv_in_use`, `committed_waiting` (only requests still waiting), `slo`, `provider_margin_ms`, `capabilities.flush`, and `json_formats`, whether the router passes a JSON `response_format` on to the engine.
   - `cache_mirror.kind` is `zmq` for SGLang, `slots` for llama.cpp, or `none` for a generic engine. SGLang reports its subscription, batches, `last_batch_age_ms`, `sequence_gap_resets`, prefills, silence warning and page count. llama.cpp reports total, busy and warm slots.
   - `engine_sync` reports whether polling is enabled, whether the last poll succeeded, how many polls the counts have stayed apart, and the engine and router counts at the last successful poll. Both `last_success_age_ms` and `last_batch_age_ms` are null until the first successful poll or batch, respectively.
-- `POST /router/flush` empties the engine's cache and the router's mirror of it. It answers 409 while the router holds a request, 501 on an engine that cannot flush, and 502 when the engine refuses.
+- With leases enabled, `GET /router/state` also gives `capabilities.leases` and `leases`, including pending decisions and completions awaiting their boundary.
+- `POST /router/flush` empties the engine's cache and the router's mirror of it. It answers 409 while the router holds a request or another flush runs, 501 on an engine that cannot flush, and 502 when the engine refuses. HTTP requests and leases wait for a flush in progress.
 
 The router refuses with a 400, and logs, what the engine's route cannot serve as
 asked, for its caller to send elsewhere: content other than text, a `tool_choice`
@@ -395,6 +401,29 @@ tokens that the engine served.
 - The router keeps no state beyond its process, and its mirror of the engine's cache starts empty, so restart the router and the engine together.
 - The operator runs and watches both, so the router does not check the engine's health: when the engine dies, its streams fail with an error, and while it hangs, its requests wait until their clients leave.
 - The log shows, at startup, the profile after read-back, the contract's warnings and errors, and the tokenizer check; while serving, failed streams, load snapshots that stay apart from the router's count of running requests for 40 polls in a row, and llama.cpp slots that go to another request than the one that claimed their prefix.
+
+### 6.6. Leases
+
+With `--engine sglang --lease-socket /run/nimbus/leases.sock`, a gateway on
+the same host can take a lease for each request. HTTP stays available.
+The `llama.cpp` and `generic` adapters serve HTTP only.
+
+Keep one `llm_nimbus.server.leases.LeaseClient` open for all streams with
+`async with LeaseClient(path) as client`. The server's `hello` gives the
+protocol version, boot id and engine.
+
+- Give `await client.acquire(...)` one of `ids`, a text `prompt`, chat `messages` with the template fields of Section 6.2, or the full `prompt_tokens` count with optional `prefix_ids`. Give only the leading ids you know. The count must match the prompt SGLang runs.
+- Pass `max_tokens`, `session_id`, `caller_request_id`, `elapsed_ms` and `remote_ttft_ms` as needed. The latency line uses `remote_ttft_fixed_ms` and `remote_ttft_per_token_ms`. Include only time before the call in `elapsed_ms`. The client accounts for queueing on the socket. With `nimbus_sim`, set `ignore_eos` on the engine.
+- A `DeclinedFrame` gives the decision and `ttft_left_ms` for the remote route. An `AcquireError` gives the code and message for this request. Cancelling the acquire ends its wait.
+- A `ClientLease` gives the local decision and `cached_tokens_estimated` at dispatch. Include its `engine_fields`, in particular `rid`, in the request to SGLang. Call `lease.sent()` just before writing. A grant that expires on the way back gives code 408. If `sent()` raises `ConnectionError`, get a fresh grant before sending.
+- Wrap the stream in `async with lease:`. It sends heartbeats during long quiet periods and releases with `abort=True` (`ended="failed"` on an exception, `"cancelled"` otherwise) unless settled first. Call `lease.observe(produced)` on each chunk to verify the grant is still active and report `first_token` or `progress` automatically, or call `lease.first_token(total)`, `lease.progress(total)` and `lease.heartbeat()` directly. Only a renewal received before use lets the client rely on a later deadline.
+- End a completed stream with `lease.complete(output_tokens, cached_tokens_reported)`, either count optional. Expiry and disconnection also cause the router to abort by `rid`.
+
+The router scores the stream from the gateway's observations, including
+tokens reported just before cancellation. Full prompts refresh a hybrid
+model's matched recurrent state at dispatch just as HTTP requests do, while
+a partial `prefix_ids` request counts reuse within that prefix without
+reordering saved states (ARCHITECTURE.md Section 2.1).
 
 ## 7. Tests
 

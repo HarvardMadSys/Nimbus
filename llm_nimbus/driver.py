@@ -133,11 +133,13 @@ class Nimbus:
         self._write(dispatches)
         self._arm()
 
-    def cancel(self, request_id: str) -> None:
+    def cancel(self, request_id: str, *, observed_ms: float | None = None) -> None:
         """The client left or the stream failed; a request the Router does not hold
         is left alone."""
         if request_id in self.requests:
-            self._write(self.delivery.cancel(self.now_ms(), request_id))
+            self._write(
+                self.delivery.cancel(self.now_ms(), request_id, observed_ms=observed_ms)
+            )
             self._arm()
 
     def cache_lost(self, request_id: str, cached_tokens: int = 0) -> None:
@@ -182,7 +184,11 @@ class Nimbus:
         return self.delivery.decision(request_id)
 
     def settle(
-        self, request_id: str, token_ms: list[float], *, ended: str | None = None
+        self,
+        request_id: str,
+        token_ms: list[float] | None = None,
+        *,
+        ended: str | None = None,
     ) -> Summary:
         """The summary of a request that has ended, and its release
         (Delivery.settle)."""
@@ -200,19 +206,52 @@ class Nimbus:
 
     # Streams ----------------------------------------------------------------------
 
-    def tokens(self, request_id: str, count: int) -> None:
-        """A local stream's chunk carried count tokens, one or more."""
-        self.delivery.tokens(self.now_ms(), request_id, count)
-        self._arm()
+    def tokens(
+        self,
+        request_id: str,
+        count: int,
+        *,
+        observed_ms: float | None = None,
+        last_ms: float | None = None,
+    ) -> list[float]:
+        """Report a local chunk and return the stream's times (Delivery.tokens)."""
+        now_ms = self.now_ms()
+        times = self.delivery.tokens(
+            now_ms, request_id, count, observed_ms=observed_ms, last_ms=last_ms
+        )
+        boundary = self.delivery.boundary
+        if (
+            not self.waking
+            and not self.closed
+            and boundary is not None
+            and boundary[0] <= now_ms
+        ):
+            # A delayed first report has already spent its gathering window;
+            # deliver through poll() so any earlier due timers fire first.
+            self._deliver(now_ms)
+        else:
+            self._arm()
+        return times
 
     def first_relayed(self, request_id: str) -> None:
         """A remote stream's first token is relayed to its client."""
         self.delivery.first_relayed(request_id)
         self._arm()
 
-    def complete(self, request_id: str, output_tokens: int) -> None:
+    def complete(
+        self, request_id: str, output_tokens: int, *, observed_ms: float | None = None
+    ) -> None:
         """A local stream ended, having produced output_tokens."""
-        self.delivery.complete(self.now_ms(), request_id, output_tokens)
+        self.delivery.complete(
+            self.now_ms(), request_id, output_tokens, observed_ms=observed_ms
+        )
+        self._arm()
+
+    def flush(self) -> None:
+        """Deliver the gathered boundary at the loop's time, leaving timers alone."""
+        delivered = self.delivery.flush(self.now_ms())
+        if delivered is not None:
+            self._write(delivered.dispatches, delivered.settled)
         self._arm()
 
     def release(self, request_id: str) -> None:
@@ -249,11 +288,8 @@ class Nimbus:
             if self.on_settled is not None:
                 self.on_settled(others)
 
-    def _wake(self) -> None:
-        """Deliver what is due by now or by the time the handle was set for, which
-        the loop may run a clock resolution early."""
-        due_ms = max(self.wake_ms, self.now_ms())
-        self.wake_handle = self.wake_ms = None
+    def _deliver(self, due_ms: float) -> None:
+        self._cancel_wake()
         set_by = self.delivery.sequence
         self.waking = True
         try:
@@ -265,6 +301,14 @@ class Nimbus:
         finally:
             self.waking = False
         self._arm()
+
+    def _wake(self) -> None:
+        """Deliver what is due by now or by the time the handle was set for, which
+        the loop may run a clock resolution early."""
+        due_ms = (
+            self.now_ms() if self.wake_ms is None else max(self.wake_ms, self.now_ms())
+        )
+        self._deliver(due_ms)
 
     def _arm(self) -> None:
         """Set the handle to the delivery layer's next wake-up time."""
@@ -343,8 +387,11 @@ class Lease:
             return
         now_ms = self.nimbus.now_ms()
         if self.route == "local":
-            self.nimbus.tokens(self.request_id, count)
-        elif not self.token_ms:
+            self.token_ms = self.nimbus.tokens(
+                self.request_id, count, observed_ms=now_ms
+            )
+            return
+        if not self.token_ms:
             self.nimbus.remote_first_token(self.request_id)
         self.token_ms.extend([now_ms] * count)
 

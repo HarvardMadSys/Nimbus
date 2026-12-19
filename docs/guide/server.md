@@ -37,6 +37,8 @@ python -m llm_nimbus.server \
 | `--kv-events-endpoint` | none | `tcp://` or `ipc://` ZMQ endpoint for SGLang's cache events, in place of the one `/server_info` reports, as across a port forward or a container bridge (`--engine sglang` only) |
 | `--policy` | `certified_commit` | Any policy in `llm_nimbus.POLICIES` |
 | `--listen` | `127.0.0.1:8000` | Bind `host:port`, bracketed IPv6 such as `[::1]:8000`, or a Unix socket such as `unix:///run/nimbus/router.sock` |
+| `--lease-socket` | none | Separate Unix socket path for SGLang leases, e.g. `/run/nimbus/leases.sock` |
+| `--lease-idle-timeout` | `300` | Seconds without a report before a lease expires (`0` disables expiry) |
 | `--telemetry` | none | Append-only JSONL telemetry file |
 | `--poll-interval` | `0.5` | Load-snapshot consistency check interval in seconds (`0` disables) |
 | `--quiet-requests` | off | Suppress per-request dispatch logs |
@@ -87,6 +89,21 @@ crash before restarting.
     no token ids, so it renders the conversation itself; the startup probes
     check that its prompt count matches Nimbus's.
 
+## Streaming directly from SGLang
+
+With `--engine sglang`, add `--lease-socket /run/nimbus/leases.sock` to the
+Nimbus startup command. A gateway on the same host can then request admission
+over this socket and stream the response directly from SGLang.
+The HTTP endpoints stay available.
+
+Keep one `llm_nimbus.server.leases.LeaseClient` open across requests.
+`await client.acquire(...)` returns a `DeclinedFrame` for a remote route,
+an `AcquireError` for a request error, or a `ClientLease` for local execution.
+For a local request, use `async with lease:` to handle heartbeats and cleanup.
+Include `lease.engine_fields` in the SGLang request and call `lease.sent()`
+just before sending it. Report each chunk's new tokens with
+`lease.observe(count)` and finish a successful stream with `lease.complete()`.
+
 ## Gateway HTTP contract
 
 Endpoints:
@@ -103,7 +120,8 @@ Endpoints:
   configuration (`model`, `engine`, `policy`, `slo`, `provider_margin_ms`,
   `capabilities`, and `json_formats`, whether a JSON `response_format` is
   passed on), and the state of its cache mirror (`cache_mirror`) and of its
-  last load comparison with the engine (`engine_sync`).
+  last load comparison with the engine (`engine_sync`). With leases enabled,
+  it also reports `capabilities.leases` and the count in `leases`.
 - `POST /router/flush`: empties the engine's cache and Nimbus's mirror of it.
   Returns `{"flushed": true}`, or `{"flushed": false, "reason": ...}` with
   `409` while Nimbus holds any request, `501` on an engine that cannot flush

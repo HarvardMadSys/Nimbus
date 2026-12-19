@@ -11,7 +11,8 @@ layer keeps the rules it counts on:
 - A boundary reaches the Router as one batch, in a fixed order: first tokens,
   then completions, then one Step that names each resident once for every token
   it produced. The Router counts the engine's decode steps from that order. The
-  batch's first tokens and its Step carry the time the boundary is delivered.
+  events carry the time the boundary is delivered. A resident's pace counts
+  from the first token's observation, even when its report arrived later.
 - A chunk may carry several tokens. A response's first is its first token, and
   the rest count toward the Step. A report of no tokens counts for nothing.
 - A request has at most one pending timer of each kind, and a later SetTimer
@@ -103,6 +104,30 @@ class Summary:
     tpot_overrun_ms: float
 
 
+class _TimedRouter(Router):
+    """Keep the GPU on boundary time and each resident on its stream's clock."""
+
+    def __init__(self, profile: Profile, policy: Policy) -> None:
+        super().__init__(profile, policy)
+        self.token_ms: dict[str, list[float]] = {}
+
+    def _first_token(self, event: FirstToken) -> None:
+        super()._first_token(event)
+        # The policy needs the observation in this very batch. Dating the event
+        # itself back would also backdate the GPU's next decode.
+        if times := self.token_ms.get(event.request_id):
+            self.requests[event.request_id].first_token_ms = times[0]
+
+    def _cancel(self, event: Cancel) -> None:
+        super()._cancel(event)
+        # Account for tokens still in the window without counting another GPU
+        # step or delivering the other streams early. Release drops this stream.
+        if times := self.token_ms.get(event.request_id):
+            state = self.requests[event.request_id]
+            state.first_token_ms = times[0]
+            state.output_tokens = len(times)
+
+
 class Delivery:
     """One engine's Router and policy, with their timers and boundaries."""
 
@@ -115,7 +140,8 @@ class Delivery:
     ) -> None:
         if isinstance(policy, str):
             policy = make_policy(policy, profile)
-        self.router = Router(profile, policy)
+        self.router = _TimedRouter(profile, policy)
+        self.ended_ms: dict[str, float] = {}
         # Tokens arriving within a quarter of the shortest decode step form one
         # boundary, so the policy decides about once a step.
         if step_window_ms is None:
@@ -131,7 +157,7 @@ class Delivery:
         # The boundary being gathered, its due time and number, and what it holds.
         self.boundary: tuple[float, int] | None = None
         self.pending_first: list[str] = []
-        self.pending_done: list[Completion] = []
+        self.pending_done: dict[str, int] = {}
         self.pending_advanced: list[str] = []
         # The requests whose first token is relayed, until they are released, and
         # those the Router sent to the provider as they arrived.
@@ -181,11 +207,15 @@ class Delivery:
             self.at_arrival.add(request_id)
         return self.apply(intents)
 
-    def cancel(self, now_ms: float, request_id: str) -> list[Dispatch]:
+    def cancel(
+        self, now_ms: float, request_id: str, *, observed_ms: float | None = None
+    ) -> list[Dispatch]:
         """The client left or the stream failed: whatever the request was doing
         stops now. A request the Router does not hold is left alone."""
         if request_id not in self.router.requests:
             return []
+        self.ended_ms[request_id] = self._observed(now_ms, request_id, observed_ms)
+        self.pending_done.pop(request_id, None)
         return self.apply(self.router.handle(Cancel(now_ms, request_id)))
 
     def cache_lost(
@@ -234,7 +264,11 @@ class Delivery:
         return "committed" if state.committed else "admitted"
 
     def settle(
-        self, request_id: str, token_ms: list[float], *, ended: str | None = None
+        self,
+        request_id: str,
+        token_ms: list[float] | None = None,
+        *,
+        ended: str | None = None,
     ) -> Summary:
         """The summary of a request that has ended, from the times its tokens
         arrived, and its release: a local request once the boundary with its
@@ -248,7 +282,7 @@ class Delivery:
         ttft_miss, tpot_miss, overrun = slo_outcome(
             self.router.profile.slo,
             state.ttft_deadline_ms,
-            token_ms,
+            token_ms or self.router.token_ms.get(request_id, []),
             state.output_tokens,
         )
         summary = Summary(
@@ -259,7 +293,7 @@ class Delivery:
             arrival_ms=state.arrival_ms,
             dispatch_ms=state.dispatch_ms,
             first_token_ms=state.first_token_ms,
-            completion_ms=state.completion_ms,
+            completion_ms=self.ended_ms.get(request_id, state.completion_ms),
             prompt_tokens=state.prompt_tokens,
             cached_tokens=state.cached_tokens,
             output_tokens=state.output_tokens,
@@ -299,26 +333,61 @@ class Delivery:
 
     # Streams ----------------------------------------------------------------------
 
-    def tokens(self, now_ms: float, request_id: str, count: int) -> None:
-        """A local stream's chunk carried count tokens."""
+    def _observed(
+        self, now_ms: float, request_id: str, observed_ms: float | None
+    ) -> float:
+        """An observation, no later than receipt and no earlier than the stream."""
+        if observed_ms is None:
+            return now_ms
+        times = self.router.token_ms.get(request_id)
+        previous = times[-1] if times else self.requests[request_id].dispatch_ms
+        return min(now_ms, max(previous, observed_ms))
+
+    def tokens(
+        self,
+        now_ms: float,
+        request_id: str,
+        count: int,
+        *,
+        observed_ms: float | None = None,
+        last_ms: float | None = None,
+    ) -> list[float]:
+        """Gather a chunk at receipt. Return the stream's observation times,
+        spreading a coalesced count over the reported span when given."""
         if count <= 0:
-            return
-        if request_id not in self.relayed:
+            return self.router.token_ms.get(request_id, [])
+        first = self._observed(now_ms, request_id, observed_ms)
+        times = self.router.token_ms.setdefault(request_id, [])
+        if last_ms is None or count == 1:
+            times.extend([first] * count)
+        else:
+            last = min(now_ms, max(first, last_ms))
+            times.extend(first + (last - first) * i / (count - 1) for i in range(count))
+        was_first = request_id not in self.relayed
+        if was_first:
             self._relay(request_id)
             self.pending_first.append(request_id)
             count -= 1
         self.pending_advanced.extend([request_id] * count)
-        self._gather(now_ms)
+        due_ms = now_ms if was_first and first + self.step_window_ms <= now_ms else None
+        self._gather(now_ms, due_ms=due_ms)
+        return times
 
     def first_relayed(self, request_id: str) -> None:
         """A remote stream's first token is relayed to its client."""
         self._relay(request_id)
 
-    def complete(self, now_ms: float, request_id: str, output_tokens: int) -> None:
+    def complete(
+        self,
+        now_ms: float,
+        request_id: str,
+        output_tokens: int,
+        *,
+        observed_ms: float | None = None,
+    ) -> None:
         """A local stream ended, having produced output_tokens."""
-        self.pending_done.append(
-            Completion(now_ms, request_id, output_tokens, route="local")
-        )
+        self.ended_ms[request_id] = self._observed(now_ms, request_id, observed_ms)
+        self.pending_done[request_id] = output_tokens
         self._gather(now_ms)
 
     def release(self, request_id: str) -> None:
@@ -327,6 +396,8 @@ class Delivery:
         self.relayed.discard(request_id)
         self.router.release(request_id)
         if request_id not in self.router.requests:
+            self.router.token_ms.pop(request_id, None)
+            self.ended_ms.pop(request_id, None)
             self._drop_timers(request_id)
             self.at_arrival.discard(request_id)
 
@@ -388,13 +459,14 @@ class Delivery:
         return (
             request_id in self.pending_first
             or request_id in self.pending_advanced
-            or any(c.request_id == request_id for c in self.pending_done)
+            or request_id in self.pending_done
         )
 
-    def _gather(self, now_ms: float) -> None:
-        if self.boundary is None:
+    def _gather(self, now_ms: float, *, due_ms: float | None = None) -> None:
+        target = now_ms + self.step_window_ms if due_ms is None else due_ms
+        if self.boundary is None or target < self.boundary[0]:
             self.sequence += 1
-            self.boundary = (now_ms + self.step_window_ms, self.sequence)
+            self.boundary = (target, self.sequence)
 
     def _due_timer(
         self, limit: float | None, set_by: int | None
@@ -422,10 +494,10 @@ class Delivery:
         """One boundary: first tokens, completions, then the step's residents."""
         self.boundary = None
         events: list = [FirstToken(now_ms, i) for i in self.pending_first]
-        events.extend(self.pending_done)
+        events.extend(Completion(now_ms, i, n) for i, n in self.pending_done.items())
         if self.pending_advanced:
             events.append(Step(now_ms, tuple(self.pending_advanced)))
-        done = tuple(completion.request_id for completion in self.pending_done)
-        self.pending_first, self.pending_done, self.pending_advanced = [], [], []
+        done = tuple(self.pending_done)
+        self.pending_first, self.pending_done, self.pending_advanced = [], {}, []
         dispatches = self.apply(self.router.handle_batch(events)) if events else []
         return Delivered(tuple(dispatches), done)

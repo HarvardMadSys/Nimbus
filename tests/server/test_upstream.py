@@ -571,6 +571,31 @@ class OwnConnections(unittest.TestCase):
         self.assertEqual(len(again), len(COMPLETION_EVENTS))
         self.assertNotEqual(requests[0][1], requests[1][1])
 
+    def test_a_sent_guard_that_raises_writes_no_request(self) -> None:
+        async def run():
+            async with Server(
+                lambda n, body: event_stream(COMPLETION_EVENTS)
+            ) as server:
+                upstream = Upstream(server.url)
+                upstream.OPENING = 0
+
+                def expired(_ms: float) -> None:
+                    raise ConnectionError("lease expired")
+
+                stream = upstream.stream(
+                    "/v1/completions", {"prompt": [1]}, sent=expired
+                )
+                try:
+                    with self.assertRaises(ConnectionError):
+                        await anext(stream)
+                finally:
+                    await stream.aclose()
+                    await upstream.aclose()
+                await asyncio.sleep(0.01)
+                return list(server.requests)
+
+        self.assertEqual(asyncio.run(run()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

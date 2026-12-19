@@ -109,7 +109,8 @@ llm_nimbus/         the library the router decides with, on the standard library
     __main__.py     python -m llm_nimbus.server: the command line and startup
     calibrate.py    python -m llm_nimbus.server.calibrate: gives the library's calibration the engine as the router reaches it
     service.py      ASGI app and asyncio layer: OpenAI-compatible API in, streamed tokens or a decline out
-    sockets.py      bind the Unix socket and remove it on shutdown
+    sockets.py      bind either Unix socket and remove it on shutdown
+    leases.py       the SGLang lease protocol, Unix listener and gateway client
     tokenizer.py    the model's tokenizer and chat template, and a request's variables, tools, and messages
     engines.py      each engine's limits, contract check, load, and slots, and SGLang's HTTP calls and aborts
     upstream.py     the upstream to the engine, on keep-alive connections of its own
@@ -149,7 +150,8 @@ first, tell it the rest. Only the first is needed to serve.
   - Timers: a request's timers stop acting once its first token is relayed, since its client then has output that no other route may follow.
   - The last chunk carries the finish reason and usage, whose cached-token count the telemetry records beside the router's estimate.
 - **Cache events**, where the engine publishes them: every page of KV it stores or evicts, with its tokens and its parent page. The engine object mirrors them, keyed by a rolling hash of each page's prefix, and counts a prompt's cached prefix as the engine's prefill matches it (`CacheMirror.estimate` in `llm_nimbus/engines/sglang.py`), up to a scheduler step of event lag.
-  - Hybrid models: a model with recurrent layers resumes a prompt only where the engine saved their state, at the end of each run of pages it stores, and the engine keeps only as many states as it has slots for, evicting them without an event while their pages stay. So the mirror counts reuse only up to the newest state points, as many as the engine's state slots, which the running requests' states share, refreshed when a request that matches one is sent.
+  - A store or removal is checked in full before the mirror changes a page or splits a long run. The subscriber skips malformed events. A prompt known only through `prefix_ids` can reuse whole pages through that prefix and at most through the penultimate token of the full prompt.
+  - Hybrid models resume only where the engine saved recurrent state, at the end of a stored run. SGLang can evict a state without evicting its KV pages. The mirror keeps the newest states up to the engine's slot count, refreshing a match at dispatch whenever the full prompt is known, on HTTP and lease dispatches alike; a partial `prefix_ids` grant counts reuse within that prefix without reordering the saved states.
   - Waiting requests: a request's estimate falls while it waits if what it rests on leaves the mirror, and the router plans it with what remains (`CacheLost`); it never rises.
   - The stream: the engine's publisher binds and the router connects, to `--kv-events-endpoint` when given or to the endpoint `/server_info` reports, as vLLM's and SGLang's event consumers do; an endpoint the publisher would connect to instead is logged as an error. A gap in the batches' sequence numbers, from dropped batches or a restarted engine, starts the mirror over, and the router logs an error if the engine prefills requests while no batch arrives.
   - The mirror starts empty, so the router and the engine start together (Section 2.4).
@@ -176,8 +178,9 @@ The engine need not provide:
 
 The router runs on the CPU of the engine's machine. Its caller reaches it over
 HTTP on a TCP port or a Unix socket (`--listen unix:///run/nimbus/router.sock`).
-For a Unix socket the router binds the path itself and passes Uvicorn the file
-descriptor, so only the router manages the path. Any existing entry makes the
+The router binds both Unix paths before probing the engine. It passes Uvicorn
+the HTTP descriptor and asyncio the optional SGLang lease socket. The same
+`bind_unix_socket` context owns each path. Any existing entry makes the
 bind fail. On shutdown, including SIGTERM, the router unlinks the path only if
 it still names a socket with the device and inode recorded at bind time. The
 deployment cleans up the runtime directory after a crash.
@@ -186,6 +189,25 @@ At local dispatch, `Service` saves the request id, decision and cached prefix
 estimate for the response headers (README.md Section 6.2). It does so before
 starting the stream, which can fail and release the request before the app
 reads its first frame.
+
+With `--lease-socket` a gateway can stream from SGLang itself (README.md
+Section 6.6). The HTTP and lease paths share request ids, cache claims,
+admission, timers and settlement. Both wait for an outstanding cache flush
+even when its original caller disconnects.
+
+- One bidirectional connection carries v1 MessagePack arrays. Each starts with a tag and follows the field order in `leases.py`. A four-byte big-endian length bounds the payload to 1 byte through 16 MiB. The server sends `Hello` first.
+- Each `Acquire` waits independently, paired by `seq` with its `Admitted`, `DeclinedFrame`, `AcquireError` or `CancelAcquire`. The budget pays for `elapsed_ms`, time from `sent_mono_ns` through receipt, and tokenization. A positive `deadline_mono_ns` lets the client update the remaining budget on receipt of a decline.
+- A grant carries SGLang's `rid`, the estimate at dispatch and a lease id scoped to the boot and the owning connection. The server checks `expires_mono_ns` on every report as well as at periodic scans. Zero disables expiry. A late report triggers `Revoked`. A valid `Sent`, `FirstToken`, `Progress` or `Heartbeat` earns a `Renewed` while expiry is enabled.
+- The client sends first tokens promptly and batches running counts once per turn of its loop. While writes drain it keeps one count and heartbeat per stream, preserves the order of each stream's reports and reserves queue space for controls. A stalled peer that exceeds the write budget loses the connection.
+- `Complete` and `Release` include any pending progress with its first and last observations. The driver spreads the increase across that interval. Any further output in the final usage counts at the end. `Release` cancels with an optional abort. Expiry or disconnect aborts by `rid`. Disconnect also cancels pending acquires.
+
+`Delivery` uses the receipt clock to gather local reports from either path.
+All events in a boundary carry its delivery time. A first observation
+(`observed_ms`) sets the resident's pace in that very decision. A first report
+already past its window reaches the planner immediately. A cancellation counts
+the stream's buffered tokens without advancing other streams. Settlement scores
+the observations once. At shutdown the driver disarms its timer and delivers
+the gathered boundary at the current time, leaving future cutoffs unfired.
 
 - **Tokenize once, in the router.** The policy needs the exact prompt length at arrival, so the server tokenizes there, on a clock that started when the request was received, so the template and the tokenizer spend the request's own budget, with the model's tokenizer and chat template loaded from the same files the engine uses, no weights. Encoding runs in a worker thread, since the tokenizer releases the GIL, and the ids go to the engine as the prompt, to its completions endpoint or, for a chat request, to its chat endpoint beside the conversation, so the engine never tokenizes and the two counts are one. An engine whose chat endpoint takes no ids, as llama-server's, renders the conversation again, and the startup probes are what hold the two counts together. A declined request's caller sends its provider the messages, which renders its own template, so the router's count serves only the cutoff there. At startup three probe conversations, one with a tool on offer and its call and result in the history, go through the engine's chat endpoint with one output token, the engine rendering them by itself, and the engine's reported prompt count must equal the router's, or the router refuses to serve: that catches tokenizer or template drift without an extra endpoint.
 - **The engine splits a chat reply.** How a model writes its reasoning and its tool calls is the engine's to know: a chat request the engine takes goes to the engine's chat endpoint, which splits the reply into reasoning, answer, and tool calls with the parsers it was launched with, and the server relays each chunk under its own id for the request, so it holds no model's format and a new model needs no code here. It asks the engine for the running output count with every chunk, which counts the tokens the engine's parser held back and the token that closes the reply, and keeps that count from the client but on the stream's last chunk. To render the prompt the engine would, it puts the tool calls a client sends back in the shape the templates take (`tokenizer.py`) and hands the template each tool as the engine's chat endpoint does (`engines.py`): SGLang's writes a missing description or parameters as null, and gives a function its tool's `defer_loading`, by which GLM's template hides a deferred tool. A template that fails on such a null, as GPT-OSS's does on a description, gets an empty description instead. A model whose template renders no conversation with tools skips the tool probe at startup, with a warning.
@@ -242,7 +264,7 @@ What holds the parts together, much of it an absence:
 
 - The Router does no I/O and reads no clock: every event carries its own time, so scripted events under a virtual clock drive it exactly as the server does.
 - A policy reads the snapshot and returns actions; it never writes a request record and never touches a socket.
-- The engine never tokenizes a request: the router sends it token ids, so the router's prompt count is the engine's (Section 2.2).
+- The prompt length the engine runs equals the count used for admission, including when the caller supplies that count (Section 2.2).
 - The SLO-aware policies hold every request in the router until it goes, so the engine's queue stays empty and its FCFS order is the router's, and they send nothing more locally while a batch prefills (Section 3.1).
 - Once a client has its first token, no timer acts on the request and no other route follows it.
 - What the router holds for a request, its record, its KV reservation, and its slot or claim on one, is released however the request ends: it completes, its client leaves, or its stream fails.
@@ -329,7 +351,7 @@ Any engine the router fronts must:
 - schedule with a fixed chunking rule, either prefill before decode or mixing a decode of every running request into each prefill pass, which the step model covers both of, taking prompts first come first served or in the order of slots the router chooses;
 - never retract a request the router's reservations admitted, which the router makes rare by keeping every running request's prompt plus allowance within the pool: outputs that outgrow their allowances can still exhaust it, and SGLang then retracts a request, as it would under its own reservations;
 - stop a request the router aborts, once its stream closes or once the router names it to the engine's abort endpoint, as SGLang needs for a request without its first token, which it otherwise stops only seconds later;
-- receive requests from the router alone.
+- receive only requests the router sent or granted a lease for.
 
 SGLang meets the contract with its defaults, and mixes when launched with
 `--enable-mixed-chunk`, which the router reads back and plans at the cost

@@ -98,8 +98,10 @@ to run after all intents have been applied.
 For a local stream, call `tokens` with each new token count and `complete` at
 the end. Wait for `handle_settled(request_ids)`, then call
 `settle(request_id, token_ms)` for each ID to get a summary and release it.
-Supply one monotonic arrival time in milliseconds per output token. Use
-`release(request_id)` instead if you need no summary.
+Omit `token_ms` to use the arrival times already reported for the local stream.
+For delayed reports, pass `observed_ms` on the same monotonic clock as Nimbus.
+For tokens collected over an interval, `last_ms` marks the end of the interval.
+Use `release(request_id)` if you need no summary.
 
 For a remote stream, call `remote_first_token` at its first token and
 `remote_complete` at the end. Settle or release the request as soon as
@@ -108,10 +110,12 @@ For a remote stream, call `remote_first_token` at its first token and
 Key methods on `Nimbus`:
 
 - `arrive(request_id, prompt_tokens, *, session_id=None, max_new_tokens=None, cached_tokens=0, received_ms=None, output_limit=None, remote_ttft_ms=None, now_ms=None)`
-- `tokens(request_id, count)` / `complete(request_id, output_tokens)`
+- `tokens(request_id, count, *, observed_ms=None, last_ms=None) -> list[float]`
+- `complete(request_id, output_tokens, *, observed_ms=None)`
 - `remote_first_token(request_id)` / `remote_complete(request_id, output_tokens)`
-- `cache_lost(request_id, cached_tokens=0)` / `cancel(request_id)`
-- `settle(request_id, token_ms, *, ended=None) -> Summary`
+- `cache_lost(request_id, cached_tokens=0)` / `cancel(request_id, *, observed_ms=None)`
+- `flush()` delivers the pending token boundary without advancing timers.
+- `settle(request_id, token_ms=None, *, ended=None) -> Summary`
 - `lease(request_id, prompt_tokens, **fields) -> Lease`, whose fields are `arrive`'s, and `release(request_id)`
 - `decision(request_id) -> str`, `snapshot() -> Snapshot`, `requests` (read-only mapping), `completed`, `close()`
 
@@ -163,4 +167,5 @@ of `step_window_ms`.
 
 - `python -m llm_nimbus.server` (`llm_nimbus.server.service`: `Service`, `create_app`, `Declined`)
 - `python -m llm_nimbus.server.calibrate`
+- `llm_nimbus.server.leases` provides `LeaseClient`, `ClientLease`, `DeclinedFrame`, and `AcquireError` for [SGLang gateways](../guide/server.md).
 - `llm_nimbus.server.telemetry`: `Record`, `Telemetry`, `LatencyReadings`, `latency_readings`

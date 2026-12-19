@@ -408,10 +408,12 @@ class CacheMirror:
         if self.shrunk and self.on_lost is not None:
             self.on_lost()
 
-    def cached_prefix(self, ids: Sequence[int]) -> int:
-        """The prompt's leading tokens a prefill reuses, as SGLang matches them
-        (estimate)."""
-        return self.estimate(prefix_hashes(ids), len(ids))[0]
+    def cached_prefix(
+        self, ids: Sequence[int], prompt_tokens: int | None = None
+    ) -> int:
+        """The reusable prefix, given the whole prompt or just its leading ids."""
+        length = len(ids) if prompt_tokens is None else prompt_tokens
+        return self.estimate(prefix_hashes(ids), length)[0]
 
     def estimate(self, hashes: np.ndarray, length: int) -> tuple[int, int | None]:
         """The leading tokens of a prompt, given its prefix hashes, that a prefill
@@ -420,7 +422,9 @@ class CacheMirror:
         deepest state point the mirror counts on; another, up to its deepest page
         held."""
         size = self.page_size
-        whole = (length - 1) // size
+        if len(hashes) > length:
+            raise ValueError("prefix_ids cannot exceed prompt_tokens")
+        whole = min(length - 1, len(hashes)) // size
         if whole <= 0:
             return 0, None
         ends = hashes[size - 1 : whole * size : size]
@@ -462,13 +466,16 @@ class CacheMirror:
         last = int(hits[-1])
         return (last + 1) * self.page_size, points[int(order[at[last]])]
 
-    def claim(self, request_id: str, ids: Sequence[int]) -> int:
+    def claim(
+        self, request_id: str, ids: Sequence[int], prompt_tokens: int | None = None
+    ) -> int:
         """The prompt's cached prefix at arrival, which falls while the request waits
         if the engine evicts what it ends at (lost())."""
         hashes = prefix_hashes(ids)
-        cached, end = self.estimate(hashes, len(ids))
+        length = len(ids) if prompt_tokens is None else prompt_tokens
+        cached, end = self.estimate(hashes, length)
         if end is not None:
-            self.claims[request_id] = Claim(hashes, len(ids), cached, end)
+            self.claims[request_id] = Claim(hashes, length, cached, end)
             self.resting.setdefault(end, set()).add(request_id)
         return cached
 
