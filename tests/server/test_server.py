@@ -199,7 +199,7 @@ class ChatThroughTheRouter(unittest.TestCase):
     ) -> None:
         """The router learns of a first token when its window closes, after the
         client has it; a cutoff in between must not start a second response."""
-        service = service_for("fcfs_cutoff")
+        service = service_for("lazy")
         service.local.http = mock_client(
             "http://engine",
             {
@@ -381,7 +381,7 @@ class LlamaCppThroughTheRouter(unittest.TestCase):
             finally:
                 await service.stop()
 
-        for policy in ("fcfs", "fcfs_cutoff", "fcfs_spillover"):
+        for policy in ("fcfs", "lazy", "eager"):
             with self.subTest(policy=policy):
                 asyncio.run(start(policy))
 
@@ -1807,7 +1807,7 @@ class Declines(unittest.TestCase):
         """Two requests 5 ms apart through the cutoff router, each with the given
         remote latency: the second is held behind the first until a 200 ms window
         brings the first's first token to the Router."""
-        service = service_for("fcfs_cutoff")
+        service = service_for("lazy")
         service.local.http = mock_client(
             "http://engine",
             {
@@ -2328,7 +2328,7 @@ class RouterState(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state["cache_mirror"]["busy_slots"], 0)
 
     async def test_the_last_good_sample_ages_through_a_failed_poll(self) -> None:
-        service = service_for("fcfs_cutoff")
+        service = service_for("lazy")
         service.poll_interval_s = 0.001
         polls = asyncio.Queue()
 

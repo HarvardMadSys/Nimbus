@@ -82,7 +82,7 @@ class Timers(unittest.TestCase):
     def test_a_request_still_waiting_goes_remote_at_its_cutoff(self) -> None:
         """FCFS with a cutoff releases "a" to the idle engine and holds "b" behind
         it; "a" stays local past its cutoff, and "b" goes remote at its own."""
-        delivery = Delivery(PROFILE, "fcfs_cutoff")
+        delivery = Delivery(PROFILE, "lazy")
         self.assertEqual(arrive(delivery, 0.0, "a"), [Dispatch(("a",), "local")])
         self.assertEqual(arrive(delivery, 5.0, "b"), [])
         self.assertEqual(delivery.poll(CUTOFF_MS + 4.0), Delivered(()))
@@ -397,7 +397,7 @@ class Shell(unittest.TestCase):
         async def serve() -> None:
             nimbus = Nimbus(
                 self.PROFILE,
-                "fcfs_cutoff",
+                "lazy",
                 on_dispatch=lambda request_id, route: sent.append((request_id, route)),
                 on_applied=lambda: None,
                 on_settled=lambda request_ids: None,
@@ -504,7 +504,7 @@ class Leases(unittest.TestCase):
         it, which enters at its cutoff, 10 ms in, routed remote."""
 
         async def serve():
-            nimbus = Nimbus(self.SOON, "fcfs_cutoff", loop=asyncio.get_running_loop())
+            nimbus = Nimbus(self.SOON, "lazy", loop=asyncio.get_running_loop())
             # "b" enters while "a" holds the engine, and leaves first.
             async with (
                 nimbus.lease("a", 100) as first,
@@ -545,7 +545,7 @@ class Leases(unittest.TestCase):
         in, and the request leaves the queue then."""
 
         async def serve():
-            nimbus = Nimbus(PROFILE, "fcfs_cutoff", loop=asyncio.get_running_loop())
+            nimbus = Nimbus(PROFILE, "lazy", loop=asyncio.get_running_loop())
             waiting = nimbus.lease("b", 100)
 
             async def hold() -> None:

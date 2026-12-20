@@ -56,7 +56,7 @@ class Fcfs(Policy):
         return [Dispatch((request.request_id,), route)]
 
 
-class FcfsCutoff(Fcfs):
+class Lazy(Fcfs):
     """FCFS behind a router that holds requests and sends one it still holds at its
     cutoff to the provider. It releases them to the engine one batch at a time, in
     arrival order: once every request it released has its first token, as many as
@@ -116,10 +116,10 @@ class FcfsCutoff(Fcfs):
         return tuple(r.request_id for r in fitting[:taken])
 
 
-class FcfsSpillover(Fcfs):
-    """FCFS behind spillover: an arrival goes to the engine only if the engine could
-    start it at its next boundary, and to the provider at once otherwise. Neither
-    route is revisited, so no request waits for the engine to free up."""
+class Eager(Fcfs):
+    """Dispatch at arrival. If the engine can start the request at its next
+    boundary, send it there. Otherwise send it to the provider immediately.
+    Neither route is revisited."""
 
     def startable(self, request: RequestState, snapshot: Snapshot) -> bool:
         """Whether the engine could start the request at its next boundary: its
@@ -430,8 +430,8 @@ class CertifiedCommit(SloAware):
 POLICIES: dict[str, type[Policy]] = {
     "all_remote": AllRemote,
     "fcfs": Fcfs,
-    "fcfs_cutoff": FcfsCutoff,
-    "fcfs_spillover": FcfsSpillover,
+    "eager": Eager,
+    "lazy": Lazy,
     "greedy": Greedy,
     "certified_commit": CertifiedCommit,
 }

@@ -17,7 +17,7 @@ class Driver(unittest.TestCase):
         self.settled = []
         self.driver = Nimbus(
             replace(PROFILE, max_running_requests=1),
-            "fcfs_cutoff",
+            "lazy",
             loop=self.loop,
             step_window_ms=10.0,
             on_settled=self.settled.extend,
@@ -64,7 +64,7 @@ class Driver(unittest.TestCase):
 
     def test_a_late_first_report_delivers_overdue_cutoffs_first(self) -> None:
         expected = {
-            "fcfs_cutoff": ("remote", "remote_at_cutoff"),
+            "lazy": ("remote", "remote_at_cutoff"),
             "greedy": ("remote", "remote_at_cutoff"),
             "certified_commit": ("local", "committed"),
         }

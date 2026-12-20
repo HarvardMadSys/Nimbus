@@ -460,7 +460,7 @@ class ModeledEngines(unittest.TestCase):
         slow = replace(MODELED, provider=replace(MODELED.provider, ttft_fixed_ms=150.0))
         for seed in range(10):
             workload = random_workload(seed)
-            for name in (*SLO_AWARE, "fcfs_cutoff"):
+            for name in (*SLO_AWARE, "lazy"):
                 with self.subTest(seed=seed, policy=name):
                     engine = ModeledEngine(slow, name, workload)
                     times: list[float] = []

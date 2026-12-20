@@ -844,7 +844,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_stop_flushes_a_long_window_at_now_without_firing_timers(
         self,
     ) -> None:
-        service = service_for("fcfs_cutoff")
+        service = service_for("lazy")
         service.step_window_ms = 60_000
         service.lease_socket = self.path
         await service.start()
@@ -871,7 +871,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_seq_and_cancellation_while_the_router_holds_a_request(
         self,
     ) -> None:
-        service = await self.start(service_for("fcfs_cutoff"))
+        service = await self.start(service_for("lazy"))
         reader, writer = await self.wire()
         writer.write(encode(Acquire(1, ids=[1])))
         first = msgspec.msgpack.decode(await read_payload(reader), type=Admitted)
@@ -921,7 +921,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(service.engine.rids)
 
     async def test_a_lease_leaves_no_room_for_a_waiting_http_stream(self) -> None:
-        service = service_for("fcfs_cutoff")
+        service = service_for("lazy")
         service.lease_socket = self.path
         service.profile = replace(PROFILE, max_running_requests=1)
         stream = PausedStream()
@@ -957,7 +957,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_shutdown_cancels_a_waiting_acquire_on_an_open_connection(
         self,
     ) -> None:
-        service = service_for("fcfs_cutoff")
+        service = service_for("lazy")
         service.lease_socket = self.path
         await service.start()
         client = await LeaseClient.connect(self.path)
@@ -1479,7 +1479,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_a_corrupt_reply_fails_pending_acquires_and_closes_the_connection(
         self,
     ) -> None:
-        service = await self.start(service_for("fcfs_cutoff"))
+        service = await self.start(service_for("lazy"))
         async with LeaseClient(self.path) as client:
             first = await client.acquire(ids=[1])
             pending = asyncio.create_task(
@@ -1791,7 +1791,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_the_pending_limit_applies_only_to_acquires_still_waiting(
         self,
     ) -> None:
-        service = await self.start(service_for("fcfs_cutoff"))
+        service = await self.start(service_for("lazy"))
         async with LeaseClient(self.path) as client:
             first = await client.acquire(ids=[1])
             with mock.patch.object(leases, "MAX_PENDING_ACQUIRES", 1):
@@ -1873,7 +1873,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
                 await service.stop()
 
         expected = {
-            "fcfs_cutoff": (DeclinedFrame, "declined_at_cutoff"),
+            "lazy": (DeclinedFrame, "declined_at_cutoff"),
             "greedy": (DeclinedFrame, "declined_at_cutoff"),
             "certified_commit": (ClientLease, "committed"),
         }
@@ -2064,7 +2064,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         from llm_nimbus.server.service import create_app
 
-        service = service_for("fcfs_cutoff")
+        service = service_for("lazy")
         service.lease_socket = self.path
         engine = service.engine
         engine.recurrent_model({"max_mamba_cache_size": 2})
@@ -2078,7 +2078,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
             LeaseClient(self.path) as client,
         ):
             engine.apply([run(10, None, (10, 11)), run(20, None, (20, 21))])
-            # While blocker prefills (in_flight), fcfs_cutoff holds waiting requests.
+            # While blocker prefills (in_flight), lazy holds waiting requests.
             blocker = await client.acquire(ids=[99], max_tokens=1)
             queued_lease = asyncio.create_task(
                 client.acquire(ids=[10, 11, 12], max_tokens=1)
@@ -2110,7 +2110,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_complete_respects_authoritative_engine_output_count_below_progress(
         self,
     ) -> None:
-        for policy in ("fcfs_cutoff", "greedy", "certified_commit"):
+        for policy in ("lazy", "greedy", "certified_commit"):
             with self.subTest(policy=policy):
                 service = service_for(policy)
                 service.lease_socket = self.path.parent / f"{policy}.sock"
