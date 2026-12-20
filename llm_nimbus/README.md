@@ -18,9 +18,8 @@ ready to run, the process in `server/`.
   no I/O, reads no clock, and draws no random numbers, so the same events always
   give the same intents.
 - `planning.py`: what the SLO-aware policies share, admission and certificates.
-- `policies.py`: the six policies, `all_remote`, `fcfs`, `fcfs_cutoff`,
-  `fcfs_spillover`, `greedy`, and `certified_commit`, which
-  `make_policy(name, profile)` builds.
+- `policies.py`: `make_policy(name, profile)` builds one of six policies,
+  `all_remote`, `fcfs`, `eager`, `lazy`, `greedy`, and `certified_commit`.
 - `delivery.py`: `Delivery`, the Router with its timers and boundaries, on its
   caller's clock, and the `Summary` it settles each request with (Section 2).
 - `driver.py`: `Nimbus`, the delivery layer on an asyncio event loop

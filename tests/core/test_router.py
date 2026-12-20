@@ -210,14 +210,14 @@ class Fcfs(unittest.TestCase):
         self.assertIn(Dispatch(("huge",), "remote"), intents)
 
     def test_cutoff_after_the_first_token_is_ignored(self) -> None:
-        r = router("fcfs_cutoff")
+        r = router("lazy")
         r.handle(Arrival(0.0, "a", 1_000))
         r.handle(FirstToken(50.0, "a"))
         self.assertEqual(r.handle(Timer(200.0, "a", "cutoff")), [])
         self.assertEqual(r.requests["a"].status, "resident")
 
 
-class FcfsCutoff(unittest.TestCase):
+class Lazy(unittest.TestCase):
     """FCFS behind the router that holds requests, on either engine: it releases one
     batch at a time, once every request it released has its first token, and sends
     one it still holds at its cutoff to the provider, never one it released."""
@@ -228,14 +228,14 @@ class FcfsCutoff(unittest.TestCase):
     def test_an_idle_engine_gets_an_arrival_at_once(self) -> None:
         for mixed in self.ENGINES:
             with self.subTest(mixed=mixed):
-                r = router("fcfs_cutoff", replace(PROFILE, mixed_batches=mixed))
+                r = router("lazy", replace(PROFILE, mixed_batches=mixed))
                 intents = r.handle(Arrival(0.0, "a", 1_000))
                 self.assertIn(Dispatch(("a",), "local"), intents)
 
     def test_arrivals_wait_for_every_released_requests_first_token(self) -> None:
         for mixed in self.ENGINES:
             with self.subTest(mixed=mixed):
-                r = router("fcfs_cutoff", replace(PROFILE, mixed_batches=mixed))
+                r = router("lazy", replace(PROFILE, mixed_batches=mixed))
                 r.handle(Arrival(0.0, "a", 100, max_new_tokens=100))
                 r.handle(Arrival(5.0, "b", 100, max_new_tokens=100))
                 r.handle(Arrival(6.0, "c", 100, max_new_tokens=100))
@@ -248,7 +248,7 @@ class FcfsCutoff(unittest.TestCase):
     ) -> None:
         for mixed in self.ENGINES:
             with self.subTest(mixed=mixed):
-                r = router("fcfs_cutoff", replace(PROFILE, mixed_batches=mixed))
+                r = router("lazy", replace(PROFILE, mixed_batches=mixed))
                 r.handle(Arrival(0.0, "a", 100, max_new_tokens=100))
                 r.handle(Arrival(5.0, "b", 100, max_new_tokens=100))
                 a_cutoff = Timer(r.requests["a"].cutoff_ms, "a", "cutoff")
@@ -266,7 +266,7 @@ class FcfsCutoff(unittest.TestCase):
         slow = replace(PROFILE, provider=replace(PROFILE.provider, ttft_fixed_ms=600.0))
         for mixed in self.ENGINES:
             with self.subTest(mixed=mixed):
-                r = router("fcfs_cutoff", replace(slow, mixed_batches=mixed))
+                r = router("lazy", replace(slow, mixed_batches=mixed))
                 intents = r.handle(Arrival(0.0, "a", 100, max_new_tokens=100))
                 self.assertIn(Dispatch(("a",), "local"), intents)
                 self.assertEqual(r.handle(Timer(0.0, "a", "cutoff")), [])
@@ -287,7 +287,7 @@ class FcfsCutoff(unittest.TestCase):
                     min_chunk_tokens=100,
                     mixed_batches=mixed,
                 )
-                r = router("fcfs_cutoff", profile)
+                r = router("lazy", profile)
                 r.handle(Arrival(0.0, "a", 100, max_new_tokens=100))
                 for at, request_id in ((5.0, "b"), (6.0, "c"), (7.0, "d")):
                     r.handle(Arrival(at, request_id, 100, max_new_tokens=100))
@@ -300,7 +300,7 @@ class FcfsCutoff(unittest.TestCase):
         # 10,000, while "c" would fit; FCFS keeps "c" behind "b" until "a" ends.
         for mixed in self.ENGINES:
             with self.subTest(mixed=mixed):
-                r = router("fcfs_cutoff", replace(PROFILE, mixed_batches=mixed))
+                r = router("lazy", replace(PROFILE, mixed_batches=mixed))
                 r.handle(Arrival(0.0, "a", 4_000))
                 r.handle(FirstToken(50.0, "a"))
                 r.handle(Arrival(60.0, "b", 1_000))
@@ -310,7 +310,7 @@ class FcfsCutoff(unittest.TestCase):
                 self.assertIn(Dispatch(("b", "c"), "local"), intents)
 
 
-class Spillover(unittest.TestCase):
+class Eager(unittest.TestCase):
     """An arrival goes local only if the engine could start it at its next
     boundary, and remote at once otherwise; neither route is revisited."""
 
@@ -323,7 +323,7 @@ class Spillover(unittest.TestCase):
         # Nothing lacks a first token, so "a" starts whatever its length. "b" and
         # "a" together hold more prompt work than one 1,500-token chunk; "c", whose
         # 900 cached tokens leave 100 to prefill, and "a" fit, with "b" gone.
-        r = router("fcfs_spillover", self.CHUNKED)
+        r = router("eager", self.CHUNKED)
         self.assertIn(Dispatch(("a",), "local"), r.handle(Arrival(0.0, "a", 1_400)))
         intents = r.handle(Arrival(1.0, "b", 600))
         self.assertIn(Dispatch(("b",), "remote"), intents)
@@ -337,18 +337,18 @@ class Spillover(unittest.TestCase):
     def test_a_full_pool_or_running_cap_sends_an_arrival_remote(self) -> None:
         # Two 1,000-token prompts each reserve 5,096 tokens of the 10,000-token
         # pool, so the second goes remote though the first decodes.
-        r = router("fcfs_spillover")
+        r = router("eager")
         r.handle(Arrival(0.0, "a", 1_000))
         r.handle(FirstToken(20.0, "a"))
         self.assertIn(Dispatch(("b",), "remote"), r.handle(Arrival(30.0, "b", 1_000)))
-        capped = router("fcfs_spillover", replace(PROFILE, max_running_requests=1))
+        capped = router("eager", replace(PROFILE, max_running_requests=1))
         capped.handle(Arrival(0.0, "a", 100))
         capped.handle(FirstToken(20.0, "a"))
         intents = capped.handle(Arrival(30.0, "b", 100))
         self.assertIn(Dispatch(("b",), "remote"), intents)
 
     def test_a_local_request_stays_local_past_its_cutoff(self) -> None:
-        r = router("fcfs_spillover", replace(self.CHUNKED, mixed_batches=True))
+        r = router("eager", replace(self.CHUNKED, mixed_batches=True))
         r.handle(Arrival(0.0, "a", 1_000))
         self.assertEqual(r.handle(Timer(170.0, "a", "cutoff")), [])
         self.assertEqual(r.requests["a"].status, "dispatched")
@@ -373,7 +373,7 @@ class State(unittest.TestCase):
         self.assertEqual(r.requests, {})
 
     def test_a_timer_for_a_finished_request_does_nothing(self) -> None:
-        r = router("fcfs_cutoff")
+        r = router("lazy")
         r.handle(Arrival(0.0, "a", 10))
         r.handle(FirstToken(20.0, "a"))
         r.handle(Completion(40.0, "a", 1))
