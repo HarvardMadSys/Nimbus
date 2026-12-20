@@ -65,9 +65,9 @@ engine's limits, loads a matching tokenizer and tracks cached prefixes.
 | [Standalone HTTP](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/standalone.py) | Connect your application to Nimbus over HTTP (`409 nimbus_declined` on overflow). |
 | [SGLang admission leases](https://harvardmadsys.github.io/Nimbus/guide/server/#streaming-directly-from-sglang) | Request admission over a Unix socket (`--lease-socket PATH`) and stream directly from SGLang over HTTP. |
 
-Follow the steps at the top of [standalone.py](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/standalone.py)
-to launch SGLang, calibrate a profile and start `llm_nimbus.server`. For SGLang
-admission leases, install from this checkout with `python -m pip install '.[server]'`.
+Install the server extra with `python -m pip install 'llm-nimbus[server]'`, then
+follow the steps at the top of [standalone.py](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/standalone.py)
+to launch SGLang, calibrate a profile and start `llm_nimbus.server`.
 
 ## Embed the Python library
 

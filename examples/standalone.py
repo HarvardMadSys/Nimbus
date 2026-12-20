@@ -7,7 +7,7 @@ r"""Stream through Nimbus over HTTP. Run these commands from the repository root
       --kv-events-config '{"publisher":"zmq","endpoint":"tcp://127.0.0.1:5557","bind":true}'
 
 2. In a second terminal, calibrate the idle engine (flushes caches).
-    python -m pip install '.[server]'
+    python -m pip install 'llm-nimbus[server]'
     python -m llm_nimbus.server.calibrate --engine sglang --workload coding \
       --engine-url http://127.0.0.1:30000 --model Qwen/Qwen3.6-35B-A3B-FP8 --profile fit.json
 
