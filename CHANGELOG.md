@@ -3,16 +3,22 @@
 The llm-nimbus distribution: the library in `llm_nimbus/`, and in its server
 extra the router as a process, `llm_nimbus/server/`.
 
-## Unreleased
+## 0.2.0, 2026-12-20
 
-- With `--engine sglang`, `--lease-socket` lets a gateway stream directly from
-  the engine and report progress over one Unix socket. Both Unix listeners
-  bind before startup checks and remove only the paths they still own.
+- With `--engine sglang`, `--lease-socket` (`LeaseClient`) lets a gateway on
+  the same host request admission and report progress over one Unix socket
+  while streaming directly from SGLang over HTTP. Both Unix listeners bind
+  before startup checks and remove only the paths they still own.
 - The mirror accepts a known prefix with the full prompt count. Full prompts
   update recurrent states at dispatch just as HTTP requests do.
 - HTTP and lease reports share `Delivery`'s observation times and SLO scoring.
   A cancellation counts tokens still awaiting their boundary. `Nimbus.flush()`
   delivers that boundary without advancing any timers.
+- Decline replies compute `ttft_left_ms` (and `deadline_mono_ns` on leases)
+  after recording telemetry, deducting any logging delay on both paths.
+- Reorganized `examples/` into self-contained guides for offline simulation
+  (`simulation.py`), standalone HTTP (`standalone.py`), an in-process gateway
+  (`gateway.py`), and an engine HTTP handler (`engine.py`).
 
 ## 0.1.0, 2026-12-19
 
