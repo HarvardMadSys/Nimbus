@@ -538,22 +538,15 @@ class _Connection:
             )
             if await entry.routed == "remote":
                 decline = service._decline(request_id, entry)
-                # Even a finite elapsed_ms can put the deadline outside
-                # MessagePack's integer range. Keep the budget in that case.
-                now_ns = time.monotonic_ns()
-                left_ns = decline.ttft_left_ms * 1_000_000
-                deadline_ns = (
-                    now_ns + int(left_ns)
-                    if -(2**63) - now_ns <= left_ns < 2**64 - now_ns
-                    else 0
-                )
+                # A very large elapsed_ms can put the deadline outside uint64.
+                deadline = time.monotonic_ns() + decline.ttft_left_ms * 1_000_000
                 self._reply(
                     DeclinedFrame(
                         seq,
                         request_id,
                         decline.decision,
                         decline.ttft_left_ms,
-                        deadline_ns,
+                        round(deadline) if 0 < deadline < 2**64 else 0,
                     )
                 )
                 return
@@ -649,7 +642,11 @@ class LeaseServer:
                 self.watchdog.cancel()
             for writer in self.connections:
                 writer.transport.abort()
-            await asyncio.gather(*self.connections.values())
+            for result in await asyncio.gather(
+                *self.connections.values(), return_exceptions=True
+            ):
+                if isinstance(result, Exception):
+                    log.exception("lease connection task failed", exc_info=result)
             if self.listener is not None:
                 await self.listener.wait_closed()
             if self.watchdog is not None:
@@ -1002,11 +999,7 @@ class ClientLease:
     @property
     def is_open(self) -> bool:
         """Whether the router still holds this grant on an open connection."""
-        return (
-            not self._settled
-            and self.lease_id in self.client._leases
-            and self.client.is_open
-        )
+        return self.lease_id in self.client._leases and self.client.is_open
 
     @property
     def expired(self) -> bool:
@@ -1055,6 +1048,7 @@ class ClientLease:
             await asyncio.gather(task, return_exceptions=True)
 
     def _forget(self) -> None:
+        self._settled = True
         if self._heartbeat_task is not None and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
         self.client._leases.pop(self.lease_id, None)
@@ -1076,6 +1070,8 @@ class ClientLease:
         self.client._check_open()
         if not self.is_open:
             raise ConnectionError("lease revoked")
+        if self.expired:
+            raise ConnectionError("lease expired")
         if produced_tokens:
             total = self._total + produced_tokens
             if self._total == 0:
@@ -1088,7 +1084,11 @@ class ClientLease:
         """Report the first token at once, even in a chunk of several."""
         if type(total_tokens) is not int or not 1 <= total_tokens < 2**64:
             raise ValueError("total_tokens must be a positive uint64")
+        self.client._check_open()
+        if not self.is_open:
+            return
         self.client._send(FirstToken(self.lease_id, total_tokens, time.monotonic_ns()))
+        self._sent = True
         self._total = max(self._total, total_tokens)
 
     def progress(self, total_tokens: int) -> None:
@@ -1098,7 +1098,7 @@ class ClientLease:
             raise ValueError("total_tokens must be a positive uint64")
         client = self.client
         client._check_open()
-        if total_tokens <= self._total or self.lease_id not in client._leases:
+        if total_tokens <= self._total or not self.is_open:
             return
         self._total = total_tokens
         now = time.monotonic_ns()
@@ -1120,11 +1120,13 @@ class ClientLease:
         for count in (output_tokens, cached_tokens_reported):
             if count is not None and (type(count) is not int or not 0 <= count < 2**64):
                 raise ValueError("a token count must be a nonnegative uint64")
+        if self._settled:
+            return
+        self.client._check_open()
         now = time.monotonic_ns()
         dirty, first, last = self.client._dirty_progress.get(self.lease_id, (0, 0, 0))
         if dirty and output_tokens is None:
             output_tokens = self._total
-        self._settled = True
         self._forget()
         self.client._send(
             Complete(
@@ -1143,9 +1145,10 @@ class ClientLease:
         where closing the stream would leave it running."""
         if ended not in ("cancelled", "failed"):
             raise ValueError("ended must be cancelled or failed")
+        if self._settled:
+            return
         now = time.monotonic_ns()
         _, first, last = self.client._dirty_progress.get(self.lease_id, (0, 0, 0))
-        self._settled = True
         self._forget()
         self.client._send(
             Release(

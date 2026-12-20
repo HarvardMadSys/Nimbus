@@ -96,13 +96,37 @@ Nimbus startup command. A gateway on the same host can then request admission
 over this socket and stream the response directly from SGLang.
 The HTTP endpoints stay available.
 
-Keep one `llm_nimbus.server.leases.LeaseClient` open across requests.
-`await client.acquire(...)` returns a `DeclinedFrame` for a remote route,
-an `AcquireError` for a request error, or a `ClientLease` for local execution.
-For a local request, use `async with lease:` to handle heartbeats and cleanup.
-Include `lease.engine_fields` in the SGLang request and call `lease.sent()`
-just before sending it. Report each chunk's new tokens with
-`lease.observe(count)` and finish a successful stream with `lease.complete()`.
+Open one connection per gateway worker with
+`async with LeaseClient("/run/nimbus/leases.sock") as client:` and reuse it
+across requests. The example below assumes the gateway has already tokenized
+the prompt and the [profile includes provider timings](calibration.md#filling-in-slos-and-provider-defaults).
+The gateway supplies the two streaming clients and `relay`.
+
+```python
+from llm_nimbus.server.leases import AcquireError, DeclinedFrame, LeaseClient
+
+
+async def serve(client: LeaseClient, prompt_ids, request, engine, provider, relay):
+    lease = await client.acquire(ids=prompt_ids)
+    if isinstance(lease, AcquireError):
+        raise RuntimeError(lease.message)
+    if isinstance(lease, DeclinedFrame):
+        async for chunk in provider.stream(request):
+            await relay(chunk)
+        return
+
+    async with lease:
+        lease.sent()
+        async for chunk in engine.stream(prompt_ids, **lease.engine_fields):
+            lease.observe(chunk.count)
+            await relay(chunk)
+        lease.complete()
+```
+
+Pass `lease.engine_fields` through to SGLang, including the request ID
+(`rid`) Nimbus needs for cancellation. Call `lease.sent()` immediately before
+sending. Each `chunk.count` is the number of **new tokens** in that chunk.
+The context manager handles heartbeats and releases an unfinished lease on exit.
 
 ## Gateway HTTP contract
 

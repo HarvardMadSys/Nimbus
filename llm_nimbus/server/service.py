@@ -846,10 +846,9 @@ class Service:
             state.prompt_tokens,
             decision,
         )
-        left_ms = state.ttft_deadline_ms - self.now_ms()
         self.driver.remote_complete(request_id, 0)
         self._record(request_id, live, ended=decision)
-        return Declined(request_id, decision, left_ms)
+        return Declined(request_id, decision, state.ttft_deadline_ms - self.now_ms())
 
     def _applied(self) -> None:
         # The pool follows the requests that may need connections, once everything

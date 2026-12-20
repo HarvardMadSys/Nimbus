@@ -7,7 +7,7 @@ a burst of prompts at an engine modeled on it, and prints the route each
 request took. ModeledEngine plays the engine on a scripted clock, so the run
 is deterministic and needs only the standard library.
 
-    python examples/basic.py
+    python -m examples.simulation
 """
 
 from __future__ import annotations

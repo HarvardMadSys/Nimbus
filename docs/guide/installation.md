@@ -79,8 +79,10 @@ uv sync --locked
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked python -m unittest discover -s tests -t .
-uv run --locked python examples/basic.py
+uv run --locked python examples/simulation.py
 uv run --locked python examples/gateway.py
+uv run --locked python examples/engine.py
+uv run --locked python examples/standalone.py --help
 uv run --locked python scripts/check_wheel.py
 ```
 

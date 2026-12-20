@@ -115,15 +115,19 @@ class _TimedRouter(Router):
         super()._first_token(event)
         # The policy needs the observation in this very batch. Dating the event
         # itself back would also backdate the GPU's next decode.
-        if times := self.token_ms.get(event.request_id):
-            self.requests[event.request_id].first_token_ms = times[0]
+        state = self.requests.get(event.request_id)
+        times = self.token_ms.get(event.request_id)
+        if state is not None and times:
+            state.first_token_ms = times[0]
 
     def _cancel(self, event: Cancel) -> None:
+        state = self.requests.get(event.request_id)
+        if state is None or state.status == "done":
+            return
         super()._cancel(event)
         # Account for tokens still in the window without counting another GPU
         # step or delivering the other streams early. Release drops this stream.
         if times := self.token_ms.get(event.request_id):
-            state = self.requests[event.request_id]
             state.first_token_ms = times[0]
             state.output_tokens = len(times)
 
@@ -279,10 +283,12 @@ class Delivery:
         if state is None or state.status != "done":
             status = "unknown" if state is None else state.status
             raise ValueError(f"request {request_id!r} has not ended: {status}")
+        if token_ms is None:
+            token_ms = self.router.token_ms.get(request_id, [])
         ttft_miss, tpot_miss, overrun = slo_outcome(
             self.router.profile.slo,
             state.ttft_deadline_ms,
-            token_ms or self.router.token_ms.get(request_id, []),
+            token_ms,
             state.output_tokens,
         )
         summary = Summary(

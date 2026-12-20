@@ -94,6 +94,8 @@ jobs:
           forbidden_modules = (
               "llm_nimbus.tests",
               "llm_nimbus.server.tests",
+              "tests",
+              "examples",
           )
           for module in forbidden_modules:
               assert find_spec(module) is None, f"unexpected installed module: {module}"
@@ -102,8 +104,9 @@ jobs:
       - name: Run the offline examples against the release wheel
         working-directory: /tmp
         run: |
-          python "$GITHUB_WORKSPACE/examples/basic.py"
+          python "$GITHUB_WORKSPACE/examples/simulation.py"
           python "$GITHUB_WORKSPACE/examples/gateway.py"
+          python "$GITHUB_WORKSPACE/examples/engine.py"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: llm-nimbus-${{ steps.version.outputs.version }}

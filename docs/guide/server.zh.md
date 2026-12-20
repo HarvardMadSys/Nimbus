@@ -82,18 +82,40 @@ socket；进程崩溃后残留的 socket 需在重启前手动清理。
     `llama-server` 的 chat 接口不接受 token ids，会自己再渲染一遍对话，由启动探针检查它的
     prompt token 数与 Nimbus 一致。
 
-## 网关直接从 SGLang 读取流
+## 网关直接从 SGLang 读取流 { #streaming-directly-from-sglang }
 
 使用 `--engine sglang` 且网关与 Nimbus 同机时，可在 Nimbus 启动命令中加上
 `--lease-socket /run/nimbus/leases.sock`。网关通过这个 socket 向 Nimbus
 申请准入，获准后直接从 SGLang 读取响应流。原有 HTTP 接口仍可使用。
 
-多个请求可共用一条 `llm_nimbus.server.leases.LeaseClient` 连接。
-`await client.acquire(...)` 返回 `DeclinedFrame` 时由网关转发至远端，
-返回 `AcquireError` 时处理请求错误，返回 `ClientLease` 时可在本地执行。
-本地请求用 `async with lease:` 管理心跳和清理。将 `lease.engine_fields`
-加入 SGLang 请求，发送前调用 `lease.sent()`。每收到一个 chunk，用
-`lease.observe(count)` 上报该块新增的 token 数，正常结束时调用 `lease.complete()`。
+每个网关工作进程用 `async with LeaseClient("/run/nimbus/leases.sock") as client:`
+建立一条连接，供多个请求复用。下面的示例假设网关已完成分词，且 profile
+中已配置云端时延。网关提供本地和云端的流式客户端以及转发函数 `relay`。
+
+```python
+from llm_nimbus.server.leases import AcquireError, DeclinedFrame, LeaseClient
+
+
+async def serve(client: LeaseClient, prompt_ids, request, engine, provider, relay):
+    lease = await client.acquire(ids=prompt_ids)
+    if isinstance(lease, AcquireError):
+        raise RuntimeError(lease.message)
+    if isinstance(lease, DeclinedFrame):
+        async for chunk in provider.stream(request):
+            await relay(chunk)
+        return
+
+    async with lease:
+        lease.sent()
+        async for chunk in engine.stream(prompt_ids, **lease.engine_fields):
+            lease.observe(chunk.count)
+            await relay(chunk)
+        lease.complete()
+```
+
+将 `lease.engine_fields` 传给 SGLang，其中的请求 ID（`rid`）用于取消请求。
+在发送前调用 `lease.sent()`。每个 `chunk.count` 表示该块**新增的 token 数**。
+上下文管理器负责发送心跳，退出时会释放未完成的租约。
 
 ## 与上游网关的 HTTP 协议契约 { #gateway-http-contract }
 
