@@ -97,7 +97,7 @@ The parts map onto the packages:
 llm_nimbus/         the library the router decides with, on the standard library alone
   profile.py        the profile: step model, SLOs, provider, limits, margins
   router.py         the Router: queue, clock, state, events, and actions, with no I/O
-  planning.py       what the SLO-aware policies share: admission and certificates
+  planning.py       admission checks and certificates for Certified Commitment
   policies.py       the policy registry
   delivery.py       the Router's boundaries and timers, on its caller's clock, and each request's summary
   driver.py         the delivery layer on the event loop, woken by one timer
@@ -125,7 +125,7 @@ tests/
 `Nimbus` in `llm_nimbus/driver.py`, which holds the delivery layer, `Delivery`
 in `llm_nimbus/delivery.py`, and through it the Router. The Router's events
 and actions, `RequestState`, and `Snapshot` live in `router.py`, the `Planner`
-the SLO-aware policies share in `planning.py`, and `Profile`, with its
+for Certified Commitment in `planning.py`, and `Profile`, with its
 `StepModel`, `SLO`, and `Provider`, in `profile.py`, all in `llm_nimbus/`.
 
 - **Server.** The ASGI app and the asyncio layer around the Router: it tokenizes each prompt (Section 2.2), hands the driver each request's arrival, cancel, and lost cache, and its stream's tokens and end, and the driver gathers a local stream's tokens into boundaries and fires the Router's timers; the server relays the engine's stream in the client's format, declines to its caller a request the Router routes remote (Section 5), and writes one telemetry record per request, from the summary the driver settles it with. It serves the endpoints README.md Section 6.2 lists.
@@ -265,7 +265,7 @@ What holds the parts together, much of it an absence:
 - The Router does no I/O and reads no clock: every event carries its own time, so scripted events under a virtual clock drive it exactly as the server does.
 - A policy reads the snapshot and returns actions; it never writes a request record and never touches a socket.
 - The prompt length the engine runs equals the count used for admission, including when the caller supplies that count (Section 2.2).
-- The SLO-aware policies hold every request in the router until it goes, so the engine's queue stays empty and its FCFS order is the router's, and they send nothing more locally while a batch prefills (Section 3.1).
+- Certified Commitment keeps the queue in the router. It sends no new local requests while a batch prefills, so the engine processes the batches in the order the planner chose (Section 3.1).
 - Once a client has its first token, no timer acts on the request and no other route follows it.
 - What the router holds for a request, its record, its KV reservation, and its slot or claim on one, is released however the request ends: it completes, its client leaves, or its stream fails.
 - Every local request carries an explicit output limit within the engine's context, and no request the engine's context cannot hold goes local.
@@ -328,20 +328,18 @@ profile's step model plus a margin (Section 6).
 
 ### 3.2. The registry
 
-`--policy` selects a policy from the registry in `policies.py`, whose entries
-README.md Section 6.3 lists. The SLO-aware ones share the admission checks and
-certificates of `planning.py`: `certified_commit` is Section 3.1, and `greedy`
-admits at each boundary what the checks allow, holds no plan, and sends a
-request still waiting at its cutoff remote.
-The baselines plan nothing: `all_remote` sends every request to the provider.
-The FCFS ones without a cutoff dispatch at arrival and leave the order to the
-engine's scheduler; those with one hold requests and release them in arrival
-order, a batch at a time, once every request released has its first token, as
-much as the engine's next pass takes, and send one still held at its cutoff to
-the provider; those with spillover dispatch an arrival only if the engine could
-start it at its next boundary, which they read from the router's state, and send
-any other to the provider at once. The engine's scheduler prefills first or
-mixes as it was launched, and each FCFS baseline serves either kind.
+`--policy` selects one of three policies in `policies.py`. The default,
+`certified_commit`, uses the admission checks and certificates in
+`planning.py` to decide when a request can safely wait past its cutoff
+(Section 3.1).
+
+`eager` decides at arrival. It offloads immediately if the engine cannot
+start the request at its next boundary. `lazy` holds requests in arrival
+order and releases a new batch once every request in the previous batch
+has its first token. It offloads requests still waiting at their cutoff.
+
+Both `eager` and `lazy` check available capacity without building a schedule
+for TTFT and TPOT.
 
 ## 4. Engine contract
 

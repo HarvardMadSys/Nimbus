@@ -22,6 +22,7 @@ validation:
 theme:
   name: material
   custom_dir: docs/theme
+  logo: assets/nimbus-white.svg
   favicon: assets/favicon.svg
   palette:
     - media: "(prefers-color-scheme: light)"
@@ -51,7 +52,6 @@ theme:
     text: Inter
     code: JetBrains Mono
   icon:
-    logo: material/cloud-sync-outline
     repo: fontawesome/brands/github
 
 extra_css:
@@ -74,7 +74,7 @@ markdown_extensions:
   - pymdownx.emoji:
       emoji_index: !!python/name:material.extensions.emoji.twemoji
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
-  # The changelog page includes the repository's CHANGELOG.md.
+  # Include the changelog and share deployment commands across guides and languages.
   - pymdownx.snippets:
       base_path: ["."]
       check_paths: true
@@ -82,6 +82,7 @@ markdown_extensions:
 # Keep templates and repository-only notes out of the published site.
 exclude_docs: |
   theme/
+  snippets/
   maintainers/
   assets/README.md
 
@@ -101,23 +102,39 @@ plugins:
           nav_translations:
             Home: 首页
             User Guide: 使用指南
-            Installation: 安装
-            Core concepts: 核心概念
+            Quickstart: 快速上手
+            Standalone: 独立服务
+            Gateway: 嵌入网关
+            Engine: 嵌入引擎
+            Integrations: 平台集成
+            Troubleshooting: 故障排查
+            How It Works: 工作原理
+            Architecture: 系统架构
+            Scheduling: 请求调度
+            Certified Commitment: 本地执行承诺
             Calibration: 引擎标定
-            Admission server: 准入服务
-            API boundaries: 能力边界
             API Reference: API 参考
-            Python API: Python API
+            Lease API: 租约 API
             Changelog: 变更记录
 
 nav:
   - Home: index.md
   - User Guide:
-      - Installation: guide/installation.md
-      - Core concepts: guide/concepts.md
+      - Quickstart: guide/installation.md
+      - Standalone:
+          - SGLang: guide/sglang.md
+          - llama.cpp: guide/llama-cpp.md
+      - Gateway: guide/gateway.md
+      - Engine: guide/engine.md
+      - Integrations: guide/boundaries.md
+      - Troubleshooting: guide/troubleshooting.md
+  - How It Works:
+      - Architecture: guide/concepts.md
+      - Scheduling: guide/scheduling.md
+      - Certified Commitment: guide/commitment.md
       - Calibration: guide/calibration.md
-      - Admission server: guide/server.md
-      - API boundaries: guide/boundaries.md
   - API Reference:
       - Python API: reference/api.md
+      - HTTP API: guide/server.md
+      - Lease API: reference/leases.md
   - Changelog: changelog.md

@@ -1,33 +1,23 @@
-# Admission server
+# HTTP server and leases
 
-[Install the `[server]` extra](installation.md) to run `llm_nimbus.server`
-alongside a local SGLang or llama.cpp engine. Run one admission server per engine.
-
-```text
-            OpenAI-compatible HTTP            streamed tokens
-  caller  ---------------------->  Nimbus  ------------------>  local engine, one GPU
-    |   <----------------------      |
-    |      409: declined             |  holds each request on its own clock and
-    v                                |  decides whether and when the engine takes it
-  remote provider, the caller's
-```
-
-It never calls a remote provider itself. Requests admitted locally stream back
-as SSE; requests routed remote are **declined with HTTP `409`** so the caller
-(for example, a central multi-tenant gateway) sends them to its own remote
-provider.
+Run one `llm_nimbus.server` per local engine. Applications can stream through
+Nimbus over HTTP. On the same host they can also [request a lease and stream
+directly from SGLang](#streaming-directly-from-sglang). In both cases the
+caller keeps the provider credentials.
 
 ## Starting the server
 
-Start the engine as described below, then [calibrate the profile and set the SLOs](calibration.md).
+For a first deployment, follow the [SGLang](sglang.md) or [llama.cpp](llama-cpp.md)
+guide to start the engine and prepare `serving.json`. With that profile ready,
+start the admission server for your engine.
 
-```bash
-python -m llm_nimbus.server \
-  --listen 127.0.0.1:8000 \
-  --profile onprem-coding-prefill-prio.json \
-  --engine sglang \
-  --engine-url http://127.0.0.1:30000
-```
+=== "SGLang"
+
+    --8<-- "docs/snippets/deploy.md:serve-sglang"
+
+=== "llama.cpp"
+
+    --8<-- "docs/snippets/deploy.md:serve-llama"
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -35,7 +25,7 @@ python -m llm_nimbus.server \
 | `--engine-url` | required | Local engine base URL (e.g. `http://127.0.0.1:30000`) |
 | `--engine` | `sglang` | `sglang`, `llama.cpp`, or `generic` |
 | `--kv-events-endpoint` | none | `tcp://` or `ipc://` ZMQ endpoint for SGLang's cache events, in place of the one `/server_info` reports, as across a port forward or a container bridge (`--engine sglang` only) |
-| `--policy` | `certified_commit` | Any policy in `llm_nimbus.POLICIES` |
+| `--policy` | `certified_commit` | One of the [built-in policies](scheduling.md#policies) in `llm_nimbus.POLICIES` |
 | `--listen` | `127.0.0.1:8000` | Bind `host:port`, bracketed IPv6 such as `[::1]:8000`, or a Unix socket such as `unix:///run/nimbus/router.sock` |
 | `--lease-socket` | none | Separate Unix socket path for SGLang leases, e.g. `/run/nimbus/leases.sock` |
 | `--lease-idle-timeout` | `300` | Seconds without a report before a lease expires (`0` disables expiry) |
@@ -51,22 +41,12 @@ crash before restarting.
 
 === "SGLang (v0.5.23)"
 
-    ```bash
-    python -m sglang.launch_server \
-      --model-path Qwen/Qwen3.6-35B-A3B-FP8 \
-      --port 30000 \
-      --max-prefill-tokens 262144 \
-      --enable-cache-report \
-      --reasoning-parser qwen3 \
-      --tool-call-parser qwen3_coder \
-      --kv-events-config '{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:5557", "bind": true}'
-    ```
+    --8<-- "docs/snippets/deploy.md:sglang"
 
-    A chat request the engine takes goes to SGLang's own `/v1/chat/completions`,
-    with the token ids Nimbus rendered, and SGLang splits the reply into
-    `reasoning_content`, `content`, and `tool_calls`. Launch it with the
-    reasoning and tool-call parsers your model needs; the two above are
-    Qwen3.6's.
+    Nimbus sends prompt token IDs to SGLang's `/v1/chat/completions`.
+    SGLang parses the reply into `reasoning_content`, `content` and `tool_calls`.
+    The two parsers above are specific to Qwen3.6. Choose the parsers that
+    match your model.
 
     At startup, Nimbus reads `/server_info`, verifies the engine contract,
     subscribes to ZMQ KV-cache events, and sends three probe conversations
@@ -77,11 +57,7 @@ crash before restarting.
 
 === "llama.cpp (`llama-server` v0.9.0, b12110)"
 
-    ```bash
-    llama-server -m gpt-oss-20b-mxfp4.gguf --port 30000 \
-      -np 16 --kv-unified --kv-unified-per-slot 131072 \
-      --cache-ram 0 --load-mode dio -fa on -ngl all -b 512 -ub 512
-    ```
+    --8<-- "docs/snippets/deploy.md:llama"
 
     This is the launch for a coding workload: 16 slots of 131,072 tokens each.
     Nimbus reads `/props`, probes batch/slot behavior at startup, and manages
@@ -96,47 +72,19 @@ Nimbus startup command. A gateway on the same host can then request admission
 over this socket and stream the response directly from SGLang.
 The HTTP endpoints stay available.
 
-Open one connection per gateway worker with
-`async with LeaseClient("/run/nimbus/leases.sock") as client:` and reuse it
-across requests. The example below assumes the gateway has already tokenized
-the prompt and the [profile includes provider timings](calibration.md#filling-in-slos-and-provider-defaults).
-The gateway supplies the two streaming clients and `relay`.
-
-```python
-from llm_nimbus.server.leases import AcquireError, DeclinedFrame, LeaseClient
-
-
-async def serve(client: LeaseClient, prompt_ids, request, engine, provider, relay):
-    lease = await client.acquire(ids=prompt_ids)
-    if isinstance(lease, AcquireError):
-        raise RuntimeError(lease.message)
-    if isinstance(lease, DeclinedFrame):
-        async for chunk in provider.stream(request):
-            await relay(chunk)
-        return
-
-    async with lease:
-        lease.sent()
-        async for chunk in engine.stream(prompt_ids, **lease.engine_fields):
-            lease.observe(chunk.count)
-            await relay(chunk)
-        lease.complete()
-```
-
-Pass `lease.engine_fields` through to SGLang, including the request ID
-(`rid`) Nimbus needs for cancellation. Call `lease.sent()` immediately before
-sending. Each `chunk.count` is the number of **new tokens** in that chunk.
-The context manager handles heartbeats and releases an unfinished lease on exit.
+See the [lease API](../reference/leases.md) for connection setup, admission
+and token reporting.
 
 ## Gateway HTTP contract
 
-Endpoints:
+For a generation request, forward the local SSE stream on success. Only
+`409` with `error.type == "nimbus_declined"` signals overflow. See the
+[gateway example](boundaries.md#http) for how to handle other responses.
 
 - `POST /v1/chat/completions` and `POST /v1/completions` (**streaming only**,
-  `"stream": true`). A local chat reply streams as the engine's chat endpoint
-  split it, with `reasoning_content`, `content`, and `tool_calls`; Nimbus
-  relays it and holds no model's reply format itself.
-- `GET /health`
+  `"stream": true`). Nimbus relays the engine's chat events, including
+  `reasoning_content`, `content` and `tool_calls`.
+- `GET /health` returns `{"status": "ok"}` when the HTTP server responds.
 - `GET /router/state`: a JSON snapshot of the router: its counts of requests
   (`residents`, `in_flight`, `waiting`, `committed_waiting`, `completed`), its
   KV accounting and limits (`kv_reserved`, `kv_in_use`, `kv_capacity`,
@@ -206,16 +154,12 @@ request is never declined after any token has streamed. When declined:
 }
 ```
 
-Possible `decision` values:
-
-- `declined_at_arrival`: rejected immediately (e.g. engine cannot meet TTFT even
-  idle, or spillover when busy).
-- `declined_at_cutoff`: held until remote cutoff, then declined without a
-  certificate.
-- `declined_at_latest_start`: no cutoff (e.g. `inf` remote latency), reached
-  latest safe local start.
-- `declined_over_context`: fits the model's context but exceeds the local
-  engine's slot/context cap.
+| `decision` | Why Nimbus declined the request |
+| --- | --- |
+| `declined_at_arrival` | Nimbus declined immediately. For example, even an idle engine would miss TTFT, or `eager` found no room in the next step. |
+| `declined_at_cutoff` | The request was still waiting at its remote cutoff with no local commitment. |
+| `declined_at_latest_start` | The request had no remote cutoff and reached its latest safe local start time. |
+| `declined_over_context` | The input fits the model’s context but exceeds the local engine’s slot or context limit. |
 
 If a client disconnects before the first chunk, Nimbus cancels a queued request.
 For an active request, the SGLang adapter sends `/abort_request`. Other adapters
@@ -224,7 +168,7 @@ close the stream.
 ### Unsupported requests (`HTTP 400`)
 
 A request the local route cannot serve as asked returns `HTTP 400` with
-`{"detail": "<reason>"}`, for the caller to send elsewhere: a non-streaming
+`{"detail": "<reason>"}`. Inspect the reason before retrying. Examples include a non-streaming
 request, content parts other than text, a `tool_choice` that forces a call,
 `parallel_tool_calls: false`, the legacy `functions` and `function_call`
 fields, a conversation the chat template refuses, and a prompt or output limit

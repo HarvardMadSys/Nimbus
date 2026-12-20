@@ -10,3 +10,24 @@
   {{ super() }}
   {% set _ = links.extend(languages) %}
 {% endblock %}
+
+{% block tabs %}
+  {# Leave Home and Changelog out of the tab bar. #}
+  {% with nav = namespace(items=nav.items | rejectattr("is_page") | list) %}
+    {% include "partials/tabs.html" %}
+  {% endwith %}
+{% endblock %}
+
+{% block scripts %}
+  {{ super() }}
+  <script>
+    // Material hides the logo on small screens. Keep the site name clickable.
+    {
+      const brand = document.querySelector(".md-header__topic:first-child .md-ellipsis")
+      const home = document.createElement("a")
+      home.href = document.querySelector("header a.md-logo").href
+      home.textContent = brand.textContent.trim()
+      brand.replaceChildren(home)
+    }
+  </script>
+{% endblock %}

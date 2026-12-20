@@ -1,5 +1,9 @@
 # Brand Assets
 
+The README uses `nimbus.svg` on light backgrounds and `nimbus-white.svg` on
+dark backgrounds. The documentation header uses the white mark in both
+themes. `favicon.svg` has extra space between the two paths at small sizes.
+
 `harvard-seas.svg` is the official Harvard John A. Paulson School of
 Engineering and Applied Sciences logo used to identify the project's research
 affiliation. `harvard-seas-wordmark.png` is a faithful rasterization of the

@@ -8,31 +8,18 @@ live on holdout cases, and writes a JSON `Profile`.
 
 ## CLI calibration (`[server]` extra)
 
-[Launch the engine](server.md) with the same flags you will use in production.
-Enable SGLang's `--enable-mixed-chunk` only if you serve with mixed batches.
-Calibration flushes caches. Keep the engine **free of other traffic** throughout.
+Launch [SGLang](sglang.md) or [llama.cpp](llama-cpp.md) with the flags
+you will use in production. Enable SGLang's `--enable-mixed-chunk` only if
+you serve with mixed batches. Calibration flushes caches. Keep the engine
+**free of other traffic** throughout.
 
-=== "SGLang (coding)"
+=== "SGLang"
 
-    ```bash
-    python -m llm_nimbus.server.calibrate \
-      --workload coding \
-      --engine sglang \
-      --engine-url http://127.0.0.1:30000 \
-      --model Qwen/Qwen3.6-35B-A3B-FP8 \
-      --profile onprem-coding-prefill-prio.json
-    ```
+    --8<-- "docs/snippets/deploy.md:fit-sglang"
 
-=== "llama.cpp (coding)"
+=== "llama.cpp"
 
-    ```bash
-    python -m llm_nimbus.server.calibrate \
-      --workload coding \
-      --engine llama.cpp \
-      --engine-url http://127.0.0.1:30000 \
-      --model openai/gpt-oss-20b \
-      --profile personal-coding.json
-    ```
+    --8<-- "docs/snippets/deploy.md:fit-llama"
 
 Calibration writes `<profile>.json` only after validation. The median
 holdout error must be at most 15%. On a mixed engine, the mixed holdouts
@@ -88,6 +75,12 @@ the TTFT budget and remote provider fields empty:
       when a caller sends neither `X-Nimbus-Remote-TTFT-Ms` nor the latency line
       headers. If left at `0`, every request must send one of them (see
       [Admission server](server.md#request-headers)).
+
+For example, set a two-second first-token budget, a 300 ms remote first
+token and 10 ms per subsequent token. Substitute your measured timings and
+pass `serving.json` to the admission server.
+
+--8<-- "docs/snippets/deploy.md:timings"
 
 When recalibrating the same workload, the CLI loads the existing profile.
 In Python, pass it as `seed` as shown above to retain `slo`, `provider`,
