@@ -41,6 +41,8 @@ PROFILE = Profile(
         input_usd_per_token=1e-6,
         output_usd_per_token=2e-6,
     ),
+    # One prompt fills a prefill chunk, so a second has to wait or go remote.
+    chunk_size_tokens=3_000,
     kv_capacity_tokens=40_000,
     context_tokens=8_192,
 )
@@ -51,16 +53,19 @@ WORKLOAD = [(100.0 * n, f"r{n}", 3_000, 64) for n in range(12)]
 
 
 def main() -> None:
-    for policy in ("fcfs", "certified_commit"):
-        served = ModeledEngine(PROFILE, policy, WORKLOAD).run()
+    for policy in ("eager", "lazy", "certified_commit"):
+        engine = ModeledEngine(PROFILE, policy, WORKLOAD)
+        served = engine.run()
         print(f"{policy}:")
         remote = missed = 0
         for arrival_ms, request_id, prompt_tokens, output_tokens in WORKLOAD:
             result = served[request_id]
+            wait_ms = engine.router.requests[request_id].dispatch_ms - arrival_ms
+            route = f"{request_id:>3}  {result.route:<6}  dispatched after {wait_ms:5.1f} ms"
             if result.route == "remote":
                 # The host sends these to its provider; the model stops here.
                 remote += 1
-                print(f"  {request_id:>3}  remote")
+                print(route)
                 continue
             deadline_ms = arrival_ms + PROFILE.slo.ttft_budget_ms(prompt_tokens)
             ttft_miss, tpot_miss, _ = slo_outcome(
@@ -69,9 +74,7 @@ def main() -> None:
             missed += ttft_miss or tpot_miss
             note = "  misses its SLO" if ttft_miss or tpot_miss else ""
             ttft_ms = result.token_ms[0] - arrival_ms
-            print(
-                f"  {request_id:>3}  local   first token after {ttft_ms:6.1f} ms{note}"
-            )
+            print(f"{route}  first token after {ttft_ms:5.1f} ms{note}")
         print(
             f"  {len(WORKLOAD) - remote} local, {remote} remote, "
             f"{missed} local missed an SLO\n"

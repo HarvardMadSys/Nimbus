@@ -1,5 +1,4 @@
-"""The planning the SLO-aware policies share: pace targets, the admission check,
-and certificates, over the Router's snapshot."""
+"""Pace targets, admission checks and certificates for Certified Commitment."""
 
 from __future__ import annotations
 

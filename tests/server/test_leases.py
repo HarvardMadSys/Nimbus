@@ -40,7 +40,7 @@ from llm_nimbus.server.leases import (
     read_payload,
 )
 from llm_nimbus.server.service import CALLER_ID_LENGTH, Service
-from tests.server.fixtures import PROFILE, service_for
+from tests.server.fixtures import PROFILE, declining_service, service_for
 from tests.server.test_engines import run, stored
 from tests.server.test_server import (
     PausedStream,
@@ -75,7 +75,12 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def start(
         self, service: Service | None = None, *, idle: float = 300.0
     ) -> Service:
-        service = service or service_for("fcfs")
+        if service is None:
+            # Leave room for 50 concurrent streams in the transport tests.
+            service = service_for()
+            service.profile = replace(
+                PROFILE, slo=replace(PROFILE.slo, output_allowance_tokens=128)
+            )
         service.lease_socket = self.path
         service.lease_idle_timeout_s = idle
         await service.start()
@@ -98,7 +103,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
                 with mock.patch("sys.stderr"), self.assertRaises(SystemExit) as error:
                     parse_args([*args, path, "--engine", cls.name])
                 self.assertEqual(error.exception.code, 2)
-                service = service_for("fcfs")
+                service = service_for()
                 service.engine = cls(service.local)
                 with self.assertRaisesRegex(ValueError, "sglang"):
                     Service(
@@ -106,7 +111,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
                         service.engine,
                         None,
                         service.telemetry,
-                        policy="fcfs",
+                        policy="eager",
                         model="test",
                         poll_interval_s=0,
                         lease_socket=self.path,
@@ -171,7 +176,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(os.path.samestat(before, self.path.lstat()))
 
     async def test_an_open_listener_leaves_a_replacement_socket_alone(self) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.lease_socket = self.path
         await service.start()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as replacement:
@@ -183,7 +188,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_startup_probes_release_the_socket(self) -> None:
         for stage in ("info", "contract_problems", "_probe_tokenizer"):
-            service = service_for("fcfs")
+            service = service_for()
             target = service.engine if stage == "info" else service
             with (
                 self.subTest(stage=stage),
@@ -198,7 +203,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_only_the_boot_and_connection_that_took_the_lease_can_use_it(
         self,
     ) -> None:
-        first = service_for("fcfs")
+        first = service_for()
         first.lease_socket = self.path
         await first.start()
         try:
@@ -348,7 +353,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
             valid.release()
 
     async def test_the_deadline_counts_tokenization_and_the_callers_clock(self) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.tokenizer = SlowTokenizer()
         await self.start(service)
         async with LeaseClient(self.path) as client:
@@ -422,7 +427,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_a_decline_spends_its_budget_while_the_client_is_not_reading(
         self,
     ) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.profile = replace(PROFILE, context_tokens=100, model_context_tokens=200)
         await self.start(service)
         async with LeaseClient(self.path) as client:
@@ -456,7 +461,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_a_decline_can_still_report_a_budget_beyond_the_wire_clock(
         self,
     ) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.profile = replace(PROFILE, context_tokens=100, model_context_tokens=200)
         await self.start(service)
         async with LeaseClient(self.path) as client:
@@ -469,7 +474,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
                 self.assertLess(decline.ttft_left_ms, 0)
 
     async def test_the_provider_line_and_the_two_contexts(self) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.profile = replace(
             PROFILE,
             context_tokens=100,
@@ -822,7 +827,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_shutdown_waits_for_a_completion_but_cancels_active_leases(
         self,
     ) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.step_window_ms = 50
         service.lease_socket = self.path
         await service.start()
@@ -978,7 +983,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_a_cancelled_flush_holds_admissions_until_the_engine_replies(
         self,
     ) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.lease_socket = self.path
         sent, resume = asyncio.Event(), asyncio.Event()
 
@@ -1175,7 +1180,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(service.leases)
 
     async def test_a_record_failure_cannot_strand_the_rest_of_a_boundary(self) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.lease_socket = self.path
         service.step_window_ms = 50
         async with (
@@ -1349,7 +1354,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
             lease.complete()
 
     async def test_a_delayed_batch_keeps_the_callers_times_and_pace(self) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.profile = replace(PROFILE, slo=replace(PROFILE.slo, tpot_ms=2))
         await self.start(service)
         async with LeaseClient(self.path) as client:
@@ -1438,7 +1443,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_an_impossible_final_count_is_bounded_and_still_ends_the_lease(
         self,
     ) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.profile = replace(PROFILE, context_tokens=32, model_context_tokens=32)
         await self.start(service, idle=0)
         async with LeaseClient(self.path) as client:
@@ -1874,7 +1879,6 @@ class Leases(unittest.IsolatedAsyncioTestCase):
 
         expected = {
             "lazy": (DeclinedFrame, "declined_at_cutoff"),
-            "greedy": (DeclinedFrame, "declined_at_cutoff"),
             "certified_commit": (ClientLease, "committed"),
         }
         for index, (policy, (frame_cls, want_decision)) in enumerate(expected.items()):
@@ -1884,7 +1888,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_flush_times_out_and_shutdown_clears_blocked_admissions(
         self,
     ) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.flush_timeout_s = 0.05
         service.lease_socket = self.path
         started, hung = asyncio.Event(), asyncio.Event()
@@ -1935,7 +1939,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
 
         # Sub-case: upstream flush recovers while stop() is already underway.
         sock2 = self.path.with_name("recover.sock")
-        svc2 = service_for("fcfs")
+        svc2 = service_for()
         svc2.lease_socket = sock2
         started2, recover2 = asyncio.Event(), asyncio.Event()
 
@@ -1974,7 +1978,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_hybrid_http_stream_records_new_states_after_a_completed_lease(
         self,
     ) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.lease_socket = self.path
         engine = service.engine
         engine.recurrent_model({"max_mamba_cache_size": 3})
@@ -2020,7 +2024,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
         from llm_nimbus.server.service import create_app
         from tests.server.test_server import complete, llama_service
 
-        service, _ = llama_service("fcfs", slots=2)
+        service, _ = llama_service("eager", slots=2)
         service.flush_timeout_s = 0.05
         prompt = list(range(1, 42))
         real_probe = server_engines.probe_request
@@ -2110,7 +2114,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
     async def test_complete_respects_authoritative_engine_output_count_below_progress(
         self,
     ) -> None:
-        for policy in ("lazy", "greedy", "certified_commit"):
+        for policy in ("lazy", "certified_commit"):
             with self.subTest(policy=policy):
                 service = service_for(policy)
                 service.lease_socket = self.path.parent / f"{policy}.sock"
@@ -2197,7 +2201,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((record.decision, record.output_tokens), ("admitted", 1))
 
     async def test_decline_budget_includes_telemetry_write(self) -> None:
-        service = await self.start(service_for("all_remote"))
+        service = await self.start(declining_service())
         now = service.now_ms
 
         def clock():

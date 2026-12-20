@@ -1,4 +1,4 @@
-"""The SLO-aware policies on scripted events: admission at boundaries, giving up or
+"""Certified Commitment on scripted events: admission at boundaries, giving up or
 committing at the cutoff, and plan execution; and on random workloads
 served by engine_model.py, in slot order and with split prompts too, and one or two
 steps ahead of the router, where every local token comes on time, as it would
@@ -58,7 +58,6 @@ MODELED = Profile(
     kv_capacity_tokens=200_000,
     context_tokens=8_192,
 )
-SLO_AWARE = ("greedy", "certified_commit")
 SLOWER = replace(PROFILE, step=replace(PROFILE.step, prefill_token_work_ms=0.1))
 
 
@@ -66,32 +65,22 @@ def dispatches(intents) -> list[Dispatch]:
     return [i for i in intents if isinstance(i, Dispatch)]
 
 
-def run(policy_name: str, profile=PROFILE) -> Router:
-    return Router(profile, make_policy(policy_name, profile))
+def router(profile: Profile = PROFILE) -> Router:
+    return Router(profile, make_policy("certified_commit", profile))
 
 
-class GreedyAndCertifiedCommit(unittest.TestCase):
+class CertifiedCommit(unittest.TestCase):
     def test_an_admissible_arrival_is_served_locally_at_once(self) -> None:
-        for name in (
-            "greedy",
-            "certified_commit",
-        ):
-            with self.subTest(policy=name):
-                r = run(name)
-                intents = r.handle(Arrival(0.0, "a", 1_000))
-                self.assertEqual(dispatches(intents), [Dispatch(("a",), "local")])
+        r = router()
+        intents = r.handle(Arrival(0.0, "a", 1_000))
+        self.assertEqual(dispatches(intents), [Dispatch(("a",), "local")])
 
     def test_a_prompt_no_dedicated_prefill_serves_on_time_goes_remote_at_arrival(
         self,
     ) -> None:
-        for name in (
-            "greedy",
-            "certified_commit",
-        ):
-            with self.subTest(policy=name):
-                r = run(name, SLOW)
-                intents = r.handle(Arrival(0.0, "a", 2_000))
-                self.assertEqual(dispatches(intents), [Dispatch(("a",), "remote")])
+        r = router(SLOW)
+        intents = r.handle(Arrival(0.0, "a", 2_000))
+        self.assertEqual(dispatches(intents), [Dispatch(("a",), "remote")])
 
     def load_resident_with_no_slack(self, r: Router) -> None:
         """A resident at its first token, with no slack, so a prefill pause is
@@ -108,45 +97,22 @@ class GreedyAndCertifiedCommit(unittest.TestCase):
             step=replace(PROFILE.step, prefill_token_work_ms=0.1),
             provider=replace(PROFILE.provider, ttft_fixed_ms=100.0),
         )
-        for name in (
-            "greedy",
-            "certified_commit",
-        ):
-            with self.subTest(policy=name):
-                r = run(name, slow)
-                intents = r.handle(Arrival(300.0, "a", 2_900, received_ms=0.0))
-                self.assertEqual(dispatches(intents), [Dispatch(("a",), "remote")])
-                self.assertEqual(r.requests["a"].ttft_deadline_ms, 500.0)
-
-    def test_greedy_waits_then_gives_up_at_the_cutoff(self) -> None:
-        r = run("greedy", SLOWER)
-        self.load_resident_with_no_slack(r)
-        intents = r.handle(Arrival(500.0, "a", 800))
-        self.assertEqual(dispatches(intents), [])
-        intents = r.handle(Timer(500.5, "a", "cutoff"))
+        r = router(slow)
+        intents = r.handle(Arrival(300.0, "a", 2_900, received_ms=0.0))
         self.assertEqual(dispatches(intents), [Dispatch(("a",), "remote")])
+        self.assertEqual(r.requests["a"].ttft_deadline_ms, 500.0)
 
-    def test_a_request_the_provider_cannot_serve_on_time_is_decided_at_arrival(
-        self,
-    ) -> None:
-        """With the provider's line past the budget, the cutoff falls before the
-        arrival. Behind a resident with no slack, greedy cannot admit "a" and
-        sends it remote as its cutoff timer fires, at once; certified commitment
-        decides then whether a plan keeps it: the same 90 ms prefill as below
-        commits."""
+    def test_a_request_with_a_past_cutoff_can_still_commit(self) -> None:
+        """The provider cannot meet the budget at arrival. The engine can
+        serve the request after its resident has banked enough slack."""
         slow = replace(SLOWER, provider=replace(SLOWER.provider, ttft_fixed_ms=600.0))
-        for name, committed in (("greedy", False), ("certified_commit", True)):
-            with self.subTest(policy=name):
-                r = run(name, slow)
-                self.load_resident_with_no_slack(r)
-                self.assertEqual(dispatches(r.handle(Arrival(500.0, "a", 800))), [])
-                self.assertLess(r.requests["a"].cutoff_ms, 500.0)
-                intents = r.handle(Timer(500.0, "a", "cutoff"))
-                if committed:
-                    self.assertEqual(dispatches(intents), [])
-                    self.assertTrue(r.requests["a"].committed)
-                else:
-                    self.assertEqual(dispatches(intents), [Dispatch(("a",), "remote")])
+        r = router(slow)
+        self.load_resident_with_no_slack(r)
+        self.assertEqual(dispatches(r.handle(Arrival(500.0, "a", 800))), [])
+        self.assertLess(r.requests["a"].cutoff_ms, 500.0)
+        intents = r.handle(Timer(500.0, "a", "cutoff"))
+        self.assertEqual(dispatches(intents), [])
+        self.assertTrue(r.requests["a"].committed)
 
     def test_certified_commit_commits_at_the_cutoff_and_dispatches_after_the_plan(
         self,
@@ -156,49 +122,43 @@ class GreedyAndCertifiedCommit(unittest.TestCase):
         token further; it banks about 40 ms per decode, so one more decode
         suffices before the prefill. The engine runs that decode ahead of the
         router, so the prefill goes out as the first step ends."""
-        for name in ("certified_commit",):
-            with self.subTest(policy=name):
-                r = run(name, SLOWER)
-                self.load_resident_with_no_slack(r)
-                self.assertEqual(dispatches(r.handle(Arrival(500.0, "a", 800))), [])
-                intents = r.handle(Timer(500.5, "a", "cutoff"))
-                self.assertEqual(dispatches(intents), [])
-                self.assertTrue(r.requests["a"].committed)
-                intents = r.handle(Step(510.1, ("r",)))
-                self.assertEqual(dispatches(intents), [Dispatch(("a",), "local")])
-                self.assertEqual(r.requests["a"].status, "dispatched")
-                # Booked behind the step the engine runs first.
-                self.assertGreater(r.gpu_free_ms, 520.0 + 90.0)
+        r = router(SLOWER)
+        self.load_resident_with_no_slack(r)
+        self.assertEqual(dispatches(r.handle(Arrival(500.0, "a", 800))), [])
+        intents = r.handle(Timer(500.5, "a", "cutoff"))
+        self.assertEqual(dispatches(intents), [])
+        self.assertTrue(r.requests["a"].committed)
+        intents = r.handle(Step(510.1, ("r",)))
+        self.assertEqual(dispatches(intents), [Dispatch(("a",), "local")])
+        self.assertEqual(r.requests["a"].status, "dispatched")
+        # Booked behind the step the engine runs first.
+        self.assertGreater(r.gpu_free_ms, 520.0 + 90.0)
 
     def test_a_window_with_two_decodes_moves_the_plan_past_both(self) -> None:
         """A stall can deliver two decode steps' tokens in one window: the plan
         moves past both, and the prefill goes out at once."""
-        for name in ("certified_commit",):
-            with self.subTest(policy=name):
-                r = run(name, SLOWER)
-                self.load_resident_with_no_slack(r)
-                r.handle(Arrival(500.0, "a", 800))
-                r.handle(Timer(500.5, "a", "cutoff"))
-                intents = r.handle(Step(520.2, ("r", "r")))
-                self.assertEqual(dispatches(intents), [Dispatch(("a",), "local")])
-                self.assertEqual(r.requests["r"].generated, 3)
+        r = router(SLOWER)
+        self.load_resident_with_no_slack(r)
+        r.handle(Arrival(500.0, "a", 800))
+        r.handle(Timer(500.5, "a", "cutoff"))
+        intents = r.handle(Step(520.2, ("r", "r")))
+        self.assertEqual(dispatches(intents), [Dispatch(("a",), "local")])
+        self.assertEqual(r.requests["r"].generated, 3)
 
     def test_a_step_split_across_windows_counts_once(self) -> None:
         """One decode step's tokens can reach the router in two windows; the plan
         counts the step once, from the tokens, and waits for the decode it needs,
         here on an engine that runs no step ahead of the router."""
-        for name in ("certified_commit",):
-            with self.subTest(policy=name):
-                r = run(name, replace(SLOWER, steps_ahead=0))
-                r.handle_batch([Arrival(0.0, "r", 1_000), Arrival(0.0, "s", 1_000)])
-                r.handle_batch([FirstToken(500.0, "r"), FirstToken(500.0, "s")])
-                r.handle(Arrival(500.0, "a", 800))
-                r.handle(Timer(500.5, "a", "cutoff"))
-                self.assertTrue(r.requests["a"].committed)
-                self.assertEqual(dispatches(r.handle(Step(510.2, ("r",)))), [])
-                self.assertEqual(dispatches(r.handle(Step(510.9, ("s",)))), [])
-                intents = r.handle(Step(520.4, ("r", "s")))
-                self.assertEqual(dispatches(intents), [Dispatch(("a",), "local")])
+        r = router(replace(SLOWER, steps_ahead=0))
+        r.handle_batch([Arrival(0.0, "r", 1_000), Arrival(0.0, "s", 1_000)])
+        r.handle_batch([FirstToken(500.0, "r"), FirstToken(500.0, "s")])
+        r.handle(Arrival(500.0, "a", 800))
+        r.handle(Timer(500.5, "a", "cutoff"))
+        self.assertTrue(r.requests["a"].committed)
+        self.assertEqual(dispatches(r.handle(Step(510.2, ("r",)))), [])
+        self.assertEqual(dispatches(r.handle(Step(510.9, ("s",)))), [])
+        intents = r.handle(Step(520.4, ("r", "s")))
+        self.assertEqual(dispatches(intents), [Dispatch(("a",), "local")])
 
     def test_a_decode_in_the_window_that_ends_a_short_batch_counts_once(
         self,
@@ -249,29 +209,24 @@ class GreedyAndCertifiedCommit(unittest.TestCase):
         """A chunked batch's members finish their prefills a chunk apart, and the
         engine would fit a new prompt into the last member's final chunk, delaying
         its first token: nothing more goes out until every member has one."""
-        for name in (
-            "greedy",
-            "certified_commit",
-        ):
-            with self.subTest(policy=name):
-                r = run(name)
-                arrivals = [
-                    Arrival(0.0, "a", 2_000, max_new_tokens=100),
-                    Arrival(0.0, "b", 2_000, max_new_tokens=100),
-                ]
-                intents = r.handle_batch(arrivals)
-                self.assertEqual(dispatches(intents), [Dispatch(("a", "b"), "local")])
-                arrival = Arrival(10.0, "c", 1_000, max_new_tokens=100)
-                self.assertEqual(dispatches(r.handle(arrival)), [])
-                self.assertEqual(dispatches(r.handle(FirstToken(30.0, "a"))), [])
-                intents = r.handle(FirstToken(50.0, "b"))
-                self.assertEqual(dispatches(intents), [Dispatch(("c",), "local")])
+        r = router()
+        arrivals = [
+            Arrival(0.0, "a", 2_000, max_new_tokens=100),
+            Arrival(0.0, "b", 2_000, max_new_tokens=100),
+        ]
+        intents = r.handle_batch(arrivals)
+        self.assertEqual(dispatches(intents), [Dispatch(("a", "b"), "local")])
+        arrival = Arrival(10.0, "c", 1_000, max_new_tokens=100)
+        self.assertEqual(dispatches(r.handle(arrival)), [])
+        self.assertEqual(dispatches(r.handle(FirstToken(30.0, "a"))), [])
+        intents = r.handle(FirstToken(50.0, "b"))
+        self.assertEqual(dispatches(intents), [Dispatch(("c",), "local")])
 
     def test_a_certificate_counts_the_prefill_margin(self) -> None:
         """The commitment above, with a 350 ms prefill margin: both arrivals still
         fit a dedicated prefill, but no plan prefills "a" by its deadline while the
         resident keeps its pace, so "a" goes remote at its cutoff."""
-        r = run("certified_commit", replace(SLOWER, margins_ms={"prefill": 350.0}))
+        r = router(replace(SLOWER, margins_ms={"prefill": 350.0}))
         self.load_resident_with_no_slack(r)
         self.assertEqual(dispatches(r.handle(Arrival(500.0, "a", 800))), [])
         intents = r.handle(Timer(500.5, "a", "cutoff"))
@@ -279,7 +234,7 @@ class GreedyAndCertifiedCommit(unittest.TestCase):
         self.assertFalse(r.requests["a"].committed)
 
     def test_without_a_certificate_the_cutoff_goes_remote(self) -> None:
-        r = run("certified_commit")
+        r = router()
         r.handle(Arrival(0.0, "r", 5_000))  # reserves 5,000 + 3,192 of 10,000
         r.handle(FirstToken(60.0, "r"))
         self.assertEqual(dispatches(r.handle(Arrival(100.0, "a", 1_000))), [])
@@ -349,25 +304,25 @@ class ModeledEngines(unittest.TestCase):
             )
             for seed in range(40):
                 workload = random_workload(seed)
-                for name in SLO_AWARE:
-                    with self.subTest(
-                        chunk=chunk,
-                        minimum=minimum,
-                        mixed=mixed,
-                        calibrated=step.mixed_calibrated,
-                        slots=slots,
-                        beside=beside,
-                        tails=tails,
-                        seed=seed,
-                        policy=name,
-                    ):
-                        engine = ModeledEngine(profile, name, workload, seed=seed)
-                        served = engine.run()
-                        self.assertEqual(engine.late_tokens(), {})
-                        self.assertEqual(
-                            {rid for _, rid, _, _ in workload},
-                            {rid for rid, s in served.items() if s.route},
-                        )
+                with self.subTest(
+                    chunk=chunk,
+                    minimum=minimum,
+                    mixed=mixed,
+                    calibrated=step.mixed_calibrated,
+                    slots=slots,
+                    beside=beside,
+                    tails=tails,
+                    seed=seed,
+                ):
+                    engine = ModeledEngine(
+                        profile, "certified_commit", workload, seed=seed
+                    )
+                    served = engine.run()
+                    self.assertEqual(engine.late_tokens(), {})
+                    self.assertEqual(
+                        {rid for _, rid, _, _ in workload},
+                        {rid for rid, s in served.items() if s.route},
+                    )
 
     def test_every_local_token_comes_on_time_two_steps_ahead(self) -> None:
         """As SGLang's overlap scheduler runs: the engine has formed the step after
@@ -382,11 +337,12 @@ class ModeledEngines(unittest.TestCase):
                 steps_ahead=2,
             )
             for seed in range(40):
-                for name in SLO_AWARE:
-                    with self.subTest(chunk=chunk, mixed=mixed, seed=seed, policy=name):
-                        engine = ModeledEngine(profile, name, random_workload(seed))
-                        engine.run()
-                        self.assertEqual(engine.late_tokens(), {})
+                with self.subTest(chunk=chunk, mixed=mixed, seed=seed):
+                    engine = ModeledEngine(
+                        profile, "certified_commit", random_workload(seed)
+                    )
+                    engine.run()
+                    self.assertEqual(engine.late_tokens(), {})
 
     def test_plans_that_start_at_the_boundary_run_late_on_an_engine_ahead(
         self,
@@ -399,12 +355,11 @@ class ModeledEngines(unittest.TestCase):
         )
         late = 0
         for seed in range(40):
-            for name in SLO_AWARE:
-                engine = ModeledEngine(
-                    profile, name, random_workload(seed), steps_ahead=1
-                )
-                engine.run()
-                late += bool(engine.late_tokens())
+            engine = ModeledEngine(
+                profile, "certified_commit", random_workload(seed), steps_ahead=1
+            )
+            engine.run()
+            late += bool(engine.late_tokens())
         self.assertGreater(late, 0)
 
     def test_a_plan_counts_its_decodes_from_its_batchs_last_first_token(
@@ -443,12 +398,15 @@ class ModeledEngines(unittest.TestCase):
             )
             late = 0
             for seed in range(40):
-                for name in SLO_AWARE:
-                    engine = ModeledEngine(
-                        profile, name, burst_workload(seed), slot_order=True, seed=seed
-                    )
-                    engine.run()
-                    late += bool(engine.late_tokens())
+                engine = ModeledEngine(
+                    profile,
+                    "certified_commit",
+                    burst_workload(seed),
+                    slot_order=True,
+                    seed=seed,
+                )
+                engine.run()
+                late += bool(engine.late_tokens())
             self.assertEqual(late > 0, some_late)
 
     def test_a_timer_due_before_its_arrival_fires_then_and_no_earlier(self) -> None:
@@ -460,7 +418,7 @@ class ModeledEngines(unittest.TestCase):
         slow = replace(MODELED, provider=replace(MODELED.provider, ttft_fixed_ms=150.0))
         for seed in range(10):
             workload = random_workload(seed)
-            for name in (*SLO_AWARE, "lazy"):
+            for name in ("certified_commit", "lazy"):
                 with self.subTest(seed=seed, policy=name):
                     engine = ModeledEngine(slow, name, workload)
                     times: list[float] = []
@@ -484,7 +442,7 @@ class ModeledEngines(unittest.TestCase):
                         {rid for _, rid, _, _ in workload},
                         {rid for rid, s in served.items() if s.route},
                     )
-                    if name in SLO_AWARE:
+                    if name == "certified_commit":
                         self.assertEqual(engine.late_tokens(), {})
 
 

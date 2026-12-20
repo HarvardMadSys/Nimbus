@@ -344,20 +344,19 @@ but text, as the route to any other engine does.
 
 ### 6.3. Policies
 
-`--policy` selects one of the library's policies. Where one sends a request
-remote, or to the provider, the router declines it to its caller (Section 6.2):
+Use `--policy` to choose how long a request can wait for the local engine.
 
-- `certified_commit`, the default: certified commitment (ARCHITECTURE.md Section 3.1); a request with no certificate at its cutoff goes remote.
-- `greedy`: at each boundary, dispatch every waiting request, in FCFS order, that the admission checks allow beside those chosen before it; a request still waiting at its cutoff goes remote.
-- `fcfs`: dispatch every request at arrival and let the engine's scheduler order the queue, with prefill priority on an engine that prefills first and mixed batches on one that mixes, whose every pass decodes the running requests first and gives the rest of its chunk to prefill, as llama.cpp always does; a request whose reservation cannot fit the KV pool or the context goes remote.
-- `lazy`: hold each request in the router and release them to the engine one batch at a time, in arrival order: once every request released has its first token, as many as the engine's next pass takes while their reservations fit the KV pool and the running cap; a request still held at its cutoff goes to the provider, and a released one stays local, however late.
-- `eager`: dispatch a request at arrival only if the engine could start it at its next boundary, with its reservation and a place under the running cap free beside every request running or sent, and no request sent lacking its first token, or the prompt work of those that do, whole, and its own within one chunk; send any other to the provider at once. Neither route is revisited.
+- `certified_commit` (default) checks TTFT and TPOT. A request can wait past its
+  cutoff only if the planner finds a feasible local schedule for all commitments
+  (ARCHITECTURE.md Section 3.1).
+- `eager` decides at arrival. If the engine cannot start the request at its next
+  boundary, Nimbus declines it immediately.
+- `lazy` queues requests in arrival order. It releases the next batch once every
+  request in the previous batch has its first token. Nimbus declines requests
+  still queued at their cutoff.
 
-Each FCFS baseline serves whichever kind of engine it fronts, as the router reads it back at startup.
-- `all_remote`: everything to the provider.
-
-The first two check SLOs before keeping a request local; the rest are
-baselines that do not.
+For all three policies, the caller handles remote inference after a decline
+(Section 6.2).
 
 ### 6.4. Telemetry
 

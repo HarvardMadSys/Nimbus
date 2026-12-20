@@ -65,7 +65,6 @@ class Driver(unittest.TestCase):
     def test_a_late_first_report_delivers_overdue_cutoffs_first(self) -> None:
         expected = {
             "lazy": ("remote", "remote_at_cutoff"),
-            "greedy": ("remote", "remote_at_cutoff"),
             "certified_commit": ("local", "committed"),
         }
         for policy, (want_route, want_decision) in expected.items():

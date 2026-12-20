@@ -11,7 +11,7 @@ from examples import engine
 from examples.standalone import chat
 from llm_nimbus import Nimbus
 from llm_nimbus.server.service import create_app
-from tests.server.fixtures import CHAT_PATH, mock_client, service_for
+from tests.server.fixtures import CHAT_PATH, declining_service, mock_client, service_for
 
 
 class EngineExample(unittest.IsolatedAsyncioTestCase):
@@ -54,13 +54,12 @@ class StandaloneExample(unittest.IsolatedAsyncioTestCase):
             mock_client("http://provider/v1", {CHAT_PATH: provider})
         )
 
-    async def stream(self, policy):
+    async def stream(self, service):
         async def check_headers(request):
             self.assertTrue(request.headers["X-Nimbus-Request-Id"])
             self.assertEqual(request.headers["X-Nimbus-Elapsed-Ms"], "0")
             self.assertNotIn("X-Nimbus-Remote-TTFT-Ms", request.headers)
 
-        service = service_for(policy)
         await service.start()
         self.addAsyncCleanup(service.stop)
         async with httpx.AsyncClient(
@@ -76,11 +75,11 @@ class StandaloneExample(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_local_stream(self):
-        self.assertIn(b"data: [DONE]", await self.stream("fcfs"))
+        self.assertIn(b"data: [DONE]", await self.stream(service_for()))
         self.assertEqual(self.forwarded, [])
 
     async def test_decline_forwards_original_request_once(self):
-        self.assertEqual(await self.stream("all_remote"), b"data: remote\n\n")
+        self.assertEqual(await self.stream(declining_service()), b"data: remote\n\n")
         self.assertEqual(
             self.forwarded,
             [

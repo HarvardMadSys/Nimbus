@@ -90,7 +90,7 @@ jobs:
           import llm_nimbus
 
           assert llm_nimbus.__version__ == version("llm-nimbus")
-          assert set(llm_nimbus.POLICIES) >= {"certified_commit", "fcfs"}
+          assert set(llm_nimbus.POLICIES) == {"certified_commit", "eager", "lazy"}
           forbidden_modules = (
               "llm_nimbus.tests",
               "llm_nimbus.server.tests",

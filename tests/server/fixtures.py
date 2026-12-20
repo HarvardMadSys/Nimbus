@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 
 import httpx
 
@@ -142,7 +143,7 @@ class StubTokenizer:
         return list(range(len(text)))
 
 
-def service_for(policy: str, slow: bool = False) -> Service:
+def service_for(policy: str = "eager", slow: bool = False) -> Service:
     completions = SlowSSE(COMPLETION_EVENTS) if slow else sse(COMPLETION_EVENTS)
     local = Upstream(
         "http://engine",
@@ -164,3 +165,12 @@ def service_for(policy: str, slow: bool = False) -> Service:
         model="test-model",
         poll_interval_s=0.0,
     )
+
+
+def declining_service() -> Service:
+    """Even an idle engine would miss the first-token deadline."""
+    service = service_for("certified_commit")
+    service.profile = replace(
+        PROFILE, step=replace(PROFILE.step, prefill_batch_overhead_ms=600.0)
+    )
+    return service

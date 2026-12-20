@@ -11,7 +11,7 @@ from dataclasses import replace
 
 from llm_nimbus.delivery import Delivered, Delivery
 from llm_nimbus.driver import Nimbus
-from llm_nimbus.policies import Fcfs, Policy
+from llm_nimbus.policies import Eager, Policy
 from llm_nimbus.router import (
     Arrival,
     CacheLost,
@@ -30,6 +30,8 @@ from tests.fixtures import PROFILE
 # start at 489 ms, before 11 ms of prefill.
 CUTOFF_MS = 170.0
 LATEST_LOCAL_MS = 489.0
+# A 100-token prompt cannot fit alongside the output allowance.
+SMALL_KV = replace(PROFILE, kv_capacity_tokens=4_096)
 
 
 class Heard(Policy):
@@ -44,8 +46,8 @@ class Heard(Policy):
         return []
 
 
-class HeardFcfs(Fcfs):
-    """FCFS, keeping the events it is asked about."""
+class HeardEager(Eager):
+    """Eager, keeping the events it is asked about."""
 
     def __init__(self, profile) -> None:
         super().__init__(profile)
@@ -80,7 +82,7 @@ def batches(delivery: Delivery) -> list[list]:
 
 class Timers(unittest.TestCase):
     def test_a_request_still_waiting_goes_remote_at_its_cutoff(self) -> None:
-        """FCFS with a cutoff releases "a" to the idle engine and holds "b" behind
+        """Lazy releases "a" to the idle engine and holds "b" behind
         it; "a" stays local past its cutoff, and "b" goes remote at its own."""
         delivery = Delivery(PROFILE, "lazy")
         self.assertEqual(arrive(delivery, 0.0, "a"), [Dispatch(("a",), "local")])
@@ -107,7 +109,7 @@ class Timers(unittest.TestCase):
     def test_a_first_token_ends_the_timers_before_its_boundary(self) -> None:
         """The client has output as soon as the first token is relayed, though the
         Router hears of it only when the boundary is delivered."""
-        policy = HeardFcfs(PROFILE)
+        policy = HeardEager(PROFILE)
         delivery = Delivery(PROFILE, policy, step_window_ms=1_000.0)
         arrive(delivery, 0.0, "a")
         delivery.tokens(10.0, "a", 1)
@@ -126,7 +128,7 @@ class Timers(unittest.TestCase):
         self.assertEqual(delivery.next_wake_ms(), 302.0)
 
     def test_a_released_request_keeps_no_timer(self) -> None:
-        delivery = Delivery(PROFILE, "fcfs")
+        delivery = Delivery(PROFILE, "eager")
         arrive(delivery, 0.0, "a")
         delivery.apply(delivery.router.handle(Cancel(1.0, "a")))
         self.assertEqual(delivery.next_wake_ms(), CUTOFF_MS)
@@ -160,9 +162,9 @@ class Boundaries(unittest.TestCase):
     def test_a_window_of_tokens_is_one_boundary_in_order(self) -> None:
         """First tokens, completions, then one Step naming each resident once per
         token; of a chunk of several tokens, the first is the first token."""
-        delivery = Delivery(PROFILE, "fcfs", step_window_ms=2.0)
+        delivery = Delivery(PROFILE, "eager", step_window_ms=2.0)
         for request_id in "abc":
-            arrive(delivery, 0.0, request_id)
+            arrive(delivery, 0.0, request_id, max_new_tokens=100)
         seen = batches(delivery)
         delivery.tokens(10.0, "a", 1)
         delivery.tokens(10.0, "b", 1)
@@ -185,7 +187,7 @@ class Boundaries(unittest.TestCase):
         )
 
     def test_a_report_of_no_tokens_counts_for_nothing(self) -> None:
-        delivery = Delivery(PROFILE, "fcfs")
+        delivery = Delivery(PROFILE, "eager")
         arrive(delivery, 0.0, "a")
         delivery.tokens(10.0, "a", 0)
         delivery.tokens(10.0, "a", -1)
@@ -196,7 +198,7 @@ class Boundaries(unittest.TestCase):
     def test_a_released_requests_tokens_still_go_with_the_boundary(self) -> None:
         """A client that leaves mid-window: its tokens reach the Router with the
         boundary, which skips the request it no longer holds."""
-        delivery = Delivery(PROFILE, "fcfs", step_window_ms=2.0)
+        delivery = Delivery(PROFILE, "eager", step_window_ms=2.0)
         arrive(delivery, 0.0, "a")
         delivery.tokens(10.0, "a", 2)
         delivery.apply(delivery.router.handle(Cancel(11.0, "a")))
@@ -233,9 +235,9 @@ class Requests(unittest.TestCase):
         )
         labels = {}
         for policy, profile, request_id, prompt, at_ms in (
-            ("all_remote", PROFILE, "huge", 9_000, 0.0),
-            ("all_remote", PROFILE, "arrival", 100, 0.0),
-            ("fcfs", PROFILE, "admitted", 100, 0.0),
+            ("eager", PROFILE, "huge", 9_000, 0.0),
+            ("eager", SMALL_KV, "arrival", 100, 0.0),
+            ("eager", PROFILE, "admitted", 100, 0.0),
             (Scripted(PROFILE), PROFILE, "keep", 100, 0.0),
             (Scripted(PROFILE), PROFILE, "cutoff", 100, CUTOFF_MS),
             (Scripted(slow, "latest_local"), slow, "latest", 100, LATEST_LOCAL_MS),
@@ -262,7 +264,7 @@ class Requests(unittest.TestCase):
         self.assertEqual(delivery.next_wake_ms(), 500.0 - 100.0 - 30.0)
 
     def test_cancelling_delivers_only_that_streams_buffered_tokens(self) -> None:
-        delivery = Delivery(PROFILE, "fcfs", step_window_ms=10.0)
+        delivery = Delivery(PROFILE, "eager", step_window_ms=10.0)
         for request in ("a", "b"):
             delivery.arrive(0.0, request, 100)
             delivery.tokens(100.0, request, 2)
@@ -278,7 +280,7 @@ class Requests(unittest.TestCase):
         self.assertEqual(delivery.snapshot().decodes, 1)
 
     def test_an_observation_does_not_move_the_boundary_clock_back(self) -> None:
-        delivery = Delivery(PROFILE, "fcfs", step_window_ms=10.0)
+        delivery = Delivery(PROFILE, "eager", step_window_ms=10.0)
         delivery.arrive(0.0, "a", 100)
         delivery.arrive(550.0, "b", 100)
         delivery.tokens(560.0, "a", 1, observed_ms=490.0)
@@ -299,7 +301,7 @@ class Requests(unittest.TestCase):
 
     def test_an_id_still_held_is_refused(self) -> None:
         """Until it is settled, and until its tokens are delivered."""
-        delivery = Delivery(PROFILE, "fcfs", step_window_ms=2.0)
+        delivery = Delivery(PROFILE, "eager", step_window_ms=2.0)
         delivery.arrive(0.0, "a", 100)
         with self.assertRaises(ValueError):
             delivery.arrive(1.0, "a", 100)
@@ -314,7 +316,7 @@ class Requests(unittest.TestCase):
     def test_a_request_settles_once_it_has_ended(self) -> None:
         """A local request ends with the boundary its completion goes with; its
         summary scores it, and settling releases it."""
-        delivery = Delivery(PROFILE, "fcfs", step_window_ms=2.0)
+        delivery = Delivery(PROFILE, "eager", step_window_ms=2.0)
         delivery.arrive(0.0, "a", 100, session_id="s")
         with self.assertRaises(ValueError):
             delivery.settle("a", [])
@@ -344,7 +346,7 @@ class Requests(unittest.TestCase):
             delivery.requests["a"] = None
 
     def test_a_remote_request_settles_once_its_stream_ends(self) -> None:
-        delivery = Delivery(PROFILE, "all_remote")
+        delivery = Delivery(SMALL_KV, "eager")
         self.assertEqual(delivery.arrive(0.0, "a", 100), [Dispatch(("a",), "remote")])
         delivery.remote_first_token(320.0, "a")
         delivery.remote_complete(400.0, "a", 9)
@@ -361,7 +363,7 @@ class Requests(unittest.TestCase):
         self.assertEqual(delivery.completed, 1)
 
     def test_settle_distinguishes_an_explicit_empty_token_list_from_none(self) -> None:
-        delivery = Delivery(PROFILE, "fcfs", step_window_ms=2.0)
+        delivery = Delivery(PROFILE, "eager", step_window_ms=2.0)
         delivery.arrive(0.0, "a", 100)
         delivery.tokens(100.0, "a", 1)
         delivery.complete(120.0, "a", 1)
@@ -370,7 +372,7 @@ class Requests(unittest.TestCase):
         self.assertTrue(summary.ttft_miss)
 
     def test_timed_router_guards_released_or_completed_requests(self) -> None:
-        delivery = Delivery(PROFILE, "fcfs", step_window_ms=2.0)
+        delivery = Delivery(PROFILE, "eager", step_window_ms=2.0)
         delivery.arrive(0.0, "a", 100)
         delivery.tokens(100.0, "a", 1)
         delivery.complete(120.0, "a", 3)
@@ -425,8 +427,8 @@ class Shell(unittest.TestCase):
 
         async def serve() -> None:
             nimbus = Nimbus(
-                PROFILE,
-                "all_remote",
+                SMALL_KV,
+                "eager",
                 on_dispatch=lambda request_id, route: labels.append(
                     nimbus.decision(request_id)
                 ),
@@ -452,7 +454,7 @@ class Leases(unittest.TestCase):
         remote request settles as the block ends."""
 
         async def serve():
-            nimbus = Nimbus(PROFILE, "all_remote", loop=asyncio.get_running_loop())
+            nimbus = Nimbus(SMALL_KV, "eager", loop=asyncio.get_running_loop())
             turned: list[bool] = []
             asyncio.get_running_loop().call_soon(turned.append, True)
             async with nimbus.lease("a", 100) as lease:
@@ -474,7 +476,7 @@ class Leases(unittest.TestCase):
 
         async def serve():
             loop = asyncio.get_running_loop()
-            nimbus = Nimbus(PROFILE, "fcfs", loop=loop, step_window_ms=5.0)
+            nimbus = Nimbus(PROFILE, "eager", loop=loop, step_window_ms=5.0)
             async with nimbus.lease("a", 100, session_id="s") as lease:
                 route = lease.route
                 lease.tokens(1)
@@ -500,7 +502,7 @@ class Leases(unittest.TestCase):
         self.assertEqual((nimbus.requests, nimbus.leases), ({}, {}))
 
     def test_a_held_request_enters_once_the_router_routes_it(self) -> None:
-        """FCFS with a cutoff releases "a" to the idle engine and holds "b" behind
+        """Lazy releases "a" to the idle engine and holds "b" behind
         it, which enters at its cutoff, 10 ms in, routed remote."""
 
         async def serve():
@@ -527,7 +529,7 @@ class Leases(unittest.TestCase):
 
     def test_an_exception_in_the_block_settles_the_request_as_failed(self) -> None:
         async def serve():
-            nimbus = Nimbus(PROFILE, "fcfs", loop=asyncio.get_running_loop())
+            nimbus = Nimbus(PROFILE, "eager", loop=asyncio.get_running_loop())
             lease = nimbus.lease("a", 100)
             with self.assertRaises(RuntimeError):
                 async with lease:
@@ -569,7 +571,7 @@ class Leases(unittest.TestCase):
 
     def test_an_id_held_by_a_lease_is_refused(self) -> None:
         async def serve():
-            nimbus = Nimbus(PROFILE, "fcfs", loop=asyncio.get_running_loop())
+            nimbus = Nimbus(PROFILE, "eager", loop=asyncio.get_running_loop())
             async with nimbus.lease("a", 100):
                 with self.assertRaises(ValueError):
                     async with nimbus.lease("a", 100):

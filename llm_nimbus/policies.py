@@ -1,8 +1,4 @@
-"""The policies, behind one interface: an event and a snapshot in, actions out.
-
-The SLO-aware policies, greedy and certified commitment, check SLOs before keeping
-a request local; the baselines are a few lines each.
-"""
+"""Scheduling policies for a local engine and a remote provider."""
 
 from __future__ import annotations
 
@@ -27,40 +23,16 @@ from llm_nimbus.router import (
 )
 
 
-class AllRemote(Policy):
-    """Every request to the provider at arrival."""
-
-    def on_event(self, event: Event, snapshot: Snapshot) -> list[Action]:
-        if isinstance(event, Arrival):
-            return [Dispatch((event.request_id,), "remote")]
-        return []
+def _fits(request: RequestState, profile: Profile, snapshot: Snapshot) -> bool:
+    """Whether the request fits on an otherwise idle engine."""
+    tokens = request.prompt_tokens + request.allowance
+    return tokens <= profile.context_tokens and tokens <= snapshot.kv_capacity
 
 
-class Fcfs(Policy):
-    """The engine alone: dispatch at arrival and let its scheduler order the queue,
-    with prefill priority on an engine that prefills first and mixed batches on one
-    that mixes. A request whose reservation cannot fit the engine's memory or the
-    context at all goes remote at arrival."""
-
-    def fits(self, request: RequestState, snapshot: Snapshot) -> bool:
-        return (
-            request.prompt_tokens + request.allowance <= self.profile.context_tokens
-            and request.prompt_tokens + request.allowance <= snapshot.kv_capacity
-        )
-
-    def on_event(self, event: Event, snapshot: Snapshot) -> list[Action]:
-        if not isinstance(event, Arrival):
-            return []
-        request = next(w for w in snapshot.waiting if w.request_id == event.request_id)
-        route = "local" if self.fits(request, snapshot) else "remote"
-        return [Dispatch((request.request_id,), route)]
-
-
-class Lazy(Fcfs):
-    """FCFS behind a router that holds requests and sends one it still holds at its
-    cutoff to the provider. It releases them to the engine one batch at a time, in
-    arrival order: once every request it released has its first token, as many as
-    the engine's next pass takes. A released request stays local however late its
+class Lazy(Policy):
+    """Queue requests in arrival order and offload those still waiting at their
+    cutoff. Release a new batch once every request in the previous batch has
+    its first token. A released request stays local however late its
     first token comes, so the engine never runs a prompt for nothing. A request
     whose cutoff has passed when it arrives, since the remote route cannot meet its
     deadline either, goes remote at once unless the engine takes it then."""
@@ -71,7 +43,7 @@ class Lazy(Fcfs):
         gone = None
         if isinstance(event, Arrival):
             request = next(r for r in held if r.request_id == event.request_id)
-            if not self.fits(request, snapshot):
+            if not _fits(request, self.profile, snapshot):
                 gone = request.request_id
         elif isinstance(event, Timer) and event.kind == "cutoff":
             if any(r.request_id == event.request_id for r in held):
@@ -116,7 +88,7 @@ class Lazy(Fcfs):
         return tuple(r.request_id for r in fitting[:taken])
 
 
-class Eager(Fcfs):
+class Eager(Policy):
     """Dispatch at arrival. If the engine can start the request at its next
     boundary, send it there. Otherwise send it to the provider immediately.
     Neither route is revisited."""
@@ -143,11 +115,10 @@ class Eager(Fcfs):
         if not isinstance(event, Arrival):
             return []
         request = next(w for w in snapshot.waiting if w.request_id == event.request_id)
-        local = self.fits(request, snapshot) and self.startable(request, snapshot)
+        local = _fits(request, self.profile, snapshot) and self.startable(
+            request, snapshot
+        )
         return [Dispatch((request.request_id,), "local" if local else "remote")]
-
-
-# SLO-aware policies -------------------------------------------------------------------
 
 
 def batch_end(snapshot: Snapshot) -> int:
@@ -159,105 +130,14 @@ def batch_end(snapshot: Snapshot) -> int:
     return snapshot.batch_end_decodes
 
 
-class SloAware(Policy):
-    """Shared event flow: release arrivals, answer timers, decide at every boundary."""
-
-    def __init__(self, profile: Profile) -> None:
-        super().__init__(profile)
-        self.planner = Planner(profile)
-
-    def on_event(self, event: Event, snapshot: Snapshot) -> list[Action]:
-        table = requests(snapshot)
-        waiting = {w.request_id: w for w in snapshot.waiting}
-        actions: list[Action] = []
-        acted: set[str] = set()
-        if isinstance(event, Arrival):
-            request = waiting[event.request_id]
-            actions.extend(self.release(request, snapshot, table))
-        elif isinstance(event, Timer):
-            request = waiting.get(event.request_id)
-            if request is None:
-                return actions
-            actions.extend(self.on_timer(event.kind, request, snapshot, table))
-        elif isinstance(event, Cancel):
-            self.forget(event.request_id)
-        acted.update(a.request_ids[0] for a in actions if isinstance(a, Dispatch))
-        # Decisions wait for a boundary while residents decode, an idle GPU being
-        # its own, and nothing more goes local while a batch prefills: the engine
-        # would fit a new prompt into its last chunk and delay its first tokens.
-        boundary = isinstance(event, (Step, Cancel)) or (
-            isinstance(event, (FirstToken, Completion)) and event.route == "local"
-        )
-        if snapshot.in_flight or (snapshot.residents and not boundary):
-            return actions
-        actions.extend(self.decide(snapshot, table, acted))
-        return actions
-
-    def release(self, request: RequestState, snapshot: Snapshot, table) -> list[Action]:
-        """An arrival no dedicated prefill on an idle GPU can serve on time goes
-        remote now; the rest wait for a boundary or a timer."""
-        if not self.planner.admissible(
-            table, [request.request_id], snapshot.now_ms, {}, {}
-        ):
-            return [Dispatch((request.request_id,), "remote")]
-        return []
-
-    def on_timer(
-        self, kind, request: RequestState, snapshot: Snapshot, table
-    ) -> list[Action]:
-        raise NotImplementedError
-
-    def forget(self, request_id: str) -> None:
-        """A request left before it was served; drop what the policy held on it."""
-
-    def decide(self, snapshot: Snapshot, table, acted: set[str]) -> list[Action]:
-        raise NotImplementedError
-
-    def queue(self, snapshot: Snapshot, acted: set[str]) -> list[RequestState]:
-        return sorted(
-            (w for w in snapshot.waiting if w.request_id not in acted),
-            key=lambda w: (w.arrival_ms, w.request_id),
-        )
-
-
-class Greedy(SloAware):
-    """Greedy: admit the FCFS prefix the checks allow at each boundary, and give up
-    at the cutoff."""
-
-    def on_timer(self, kind, request, snapshot, table) -> list[Action]:
-        if kind == "cutoff" or (
-            kind == "latest_local" and math.isinf(request.cutoff_ms)
-        ):
-            return [Dispatch((request.request_id,), "remote")]
-        return []
-
-    def decide(self, snapshot, table, acted) -> list[Action]:
-        start_ms, residents = self.planner.dispatch_state(snapshot)
-        # Residents may end in the steps the engine runs before the batch.
-        planned = bool(self.planner.ahead(snapshot))
-        prefixes = {i: k for i, k, _ in residents}
-        firsts = {i: f for i, k, f in residents}
-        batch: list[str] = []
-        for candidate in self.queue(snapshot, acted):
-            if self.planner.admissible(
-                table,
-                [*batch, candidate.request_id],
-                start_ms,
-                prefixes,
-                firsts,
-                planned=planned,
-            ):
-                batch.append(candidate.request_id)
-        return [Dispatch(tuple(batch), "local")] if batch else []
-
-
-class CertifiedCommit(SloAware):
+class CertifiedCommit(Policy):
     """Keep a request local past its cutoff only with a certificate for every
     commitment, a plan that prefills each by its deadline while residents keep
     their pace targets, and execute the plan as dispatches."""
 
     def __init__(self, profile: Profile) -> None:
         super().__init__(profile)
+        self.planner = Planner(profile)
         self.committed: set[str] = set()
         self.plan: list = []
         # The decode count where the plan's next step starts, None until the first
@@ -268,17 +148,45 @@ class CertifiedCommit(SloAware):
         # follows ends, which a mixed engine's passes give them.
         self.plan_counts: dict[str, int] = {}
 
-    def release(self, request, snapshot, table) -> list[Action]:
-        actions = super().release(request, snapshot, table)
+    def on_event(self, event: Event, snapshot: Snapshot) -> list[Action]:
+        table = requests(snapshot)
+        waiting = {w.request_id: w for w in snapshot.waiting}
+        actions: list[Action] = []
+        if isinstance(event, Arrival):
+            request = waiting[event.request_id]
+            actions.extend(self.release(request, snapshot, table))
+        elif isinstance(event, Timer):
+            request = waiting.get(event.request_id)
+            if request is None:
+                return actions
+            actions.extend(self.on_timer(event.kind, request, snapshot, table))
+        elif isinstance(event, Cancel):
+            self.committed.discard(event.request_id)
+        # Decisions wait for a boundary while residents decode, an idle GPU being
+        # its own, and nothing more goes local while a batch prefills: the engine
+        # would fit a new prompt into its last chunk and delay its first tokens.
+        boundary = isinstance(event, (Step, Cancel)) or (
+            isinstance(event, (FirstToken, Completion)) and event.route == "local"
+        )
+        if snapshot.in_flight or (snapshot.residents and not boundary):
+            return actions
+        acted = {a.request_ids[0] for a in actions if isinstance(a, Dispatch)}
+        actions.extend(self.decide(snapshot, table, acted))
+        return actions
+
+    def release(self, request: RequestState, snapshot: Snapshot, table) -> list[Action]:
+        # Decline immediately if even an idle GPU would miss the deadline.
+        if not self.planner.admissible(
+            table, [request.request_id], snapshot.now_ms, {}, {}
+        ):
+            return [Dispatch((request.request_id,), "remote")]
         # Without a remote route at all, a provider streaming slower than the TPOT
         # or a host that has none, commit at arrival if certified.
-        if (
-            not actions
-            and math.isinf(request.cutoff_ms)
-            and self.try_commit(request.request_id, snapshot, table)
+        if math.isinf(request.cutoff_ms) and self.try_commit(
+            request.request_id, snapshot, table
         ):
-            actions.append(Mark(request.request_id))
-        return actions
+            return [Mark(request.request_id)]
+        return []
 
     def on_timer(self, kind, request, snapshot, table) -> list[Action]:
         if request.request_id in self.committed:
@@ -291,8 +199,11 @@ class CertifiedCommit(SloAware):
             return [Dispatch((request.request_id,), "remote")]
         return []
 
-    def forget(self, request_id: str) -> None:
-        self.committed.discard(request_id)
+    def queue(self, snapshot: Snapshot, acted: set[str]) -> list[RequestState]:
+        return sorted(
+            (w for w in snapshot.waiting if w.request_id not in acted),
+            key=lambda w: (w.arrival_ms, w.request_id),
+        )
 
     def try_commit(self, request_id: str, snapshot, table) -> bool:
         start_ms, residents = self.planner.planning_state(snapshot)
@@ -428,11 +339,8 @@ class CertifiedCommit(SloAware):
 
 
 POLICIES: dict[str, type[Policy]] = {
-    "all_remote": AllRemote,
-    "fcfs": Fcfs,
     "eager": Eager,
     "lazy": Lazy,
-    "greedy": Greedy,
     "certified_commit": CertifiedCommit,
 }
 
