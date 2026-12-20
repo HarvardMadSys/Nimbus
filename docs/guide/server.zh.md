@@ -35,6 +35,8 @@ python -m llm_nimbus.server \
 | `--kv-events-endpoint` | 无 | SGLang 缓存事件的 ZMQ 地址（`tcp://` 或 `ipc://`），用于替代 `/server_info` 上报的地址，例如经端口转发或容器网桥访问时（仅 `--engine sglang`） |
 | `--policy` | `certified_commit` | `llm_nimbus.POLICIES` 中的任意策略 |
 | `--listen` | `127.0.0.1:8000` | 监听地址 `host:port`、带方括号的 IPv6（如 `[::1]:8000`）或 Unix socket（如 `unix:///run/nimbus/router.sock`） |
+| `--lease-socket` | 无 | SGLang 租约专用的 Unix socket 路径，例如 `/run/nimbus/leases.sock` |
+| `--lease-idle-timeout` | `300` | 服务端连续多久未收到上报就撤销租约（秒），设为 `0` 关闭超时 |
 | `--telemetry` | 无 | 追加写入请求级 JSONL 遥测日志 |
 | `--poll-interval` | `0.5` | 引擎负载快照一致性巡检周期（秒，`0` 关闭） |
 | `--quiet-requests` | 关 | 关闭逐请求调度日志 |
@@ -80,6 +82,19 @@ socket；进程崩溃后残留的 socket 需在重启前手动清理。
     `llama-server` 的 chat 接口不接受 token ids，会自己再渲染一遍对话，由启动探针检查它的
     prompt token 数与 Nimbus 一致。
 
+## 网关直接从 SGLang 读取流
+
+使用 `--engine sglang` 且网关与 Nimbus 同机时，可在 Nimbus 启动命令中加上
+`--lease-socket /run/nimbus/leases.sock`。网关通过这个 socket 向 Nimbus
+申请准入，获准后直接从 SGLang 读取响应流。原有 HTTP 接口仍可使用。
+
+多个请求可共用一条 `llm_nimbus.server.leases.LeaseClient` 连接。
+`await client.acquire(...)` 返回 `DeclinedFrame` 时由网关转发至远端，
+返回 `AcquireError` 时处理请求错误，返回 `ClientLease` 时可在本地执行。
+本地请求用 `async with lease:` 管理心跳和清理。将 `lease.engine_fields`
+加入 SGLang 请求，发送前调用 `lease.sent()`。每收到一个 chunk，用
+`lease.observe(count)` 上报该块新增的 token 数，正常结束时调用 `lease.complete()`。
+
 ## 与上游网关的 HTTP 协议契约 { #gateway-http-contract }
 
 暴露接口：
@@ -94,7 +109,7 @@ socket；进程崩溃后残留的 socket 需在重启前手动清理。
   `max_running_requests`）、配置（`model`、`engine`、`policy`、`slo`、
   `provider_margin_ms`、`capabilities`，以及表示是否透传 JSON `response_format` 的
   `json_formats`），还有缓存镜像（`cache_mirror`）与最近一次引擎负载比对
-  （`engine_sync`）的状态。
+  （`engine_sync`）的状态。启用租约后，还会返回 `capabilities.leases` 和租约计数 `leases`。
 - `POST /router/flush`：清空引擎缓存及 Nimbus 的缓存镜像。成功时返回
   `{"flushed": true}`；否则返回 `{"flushed": false, "reason": ...}`：Nimbus 仍持有请求时
   为 `409`，引擎不支持清空（`generic`）时为 `501`，引擎拒绝时为 `502`。这里的 `409`

@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import logging
+import math
 import sys
 from contextlib import ExitStack
 from pathlib import Path
@@ -38,6 +39,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--listen",
         default="127.0.0.1:8000",
         help="host:port, [IPv6]:port or unix://path to bind",
+    )
+    parser.add_argument(
+        "--lease-socket",
+        help="Unix socket path for callers that stream from SGLang themselves",
+    )
+    parser.add_argument(
+        "--lease-idle-timeout",
+        type=float,
+        default=300.0,
+        help="seconds without a report before a lease is cancelled, 0 to turn off",
     )
     parser.add_argument(
         "--policy", default="certified_commit", choices=sorted(POLICIES)
@@ -106,6 +117,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             number = -1
         if not 0 <= number <= 65_535:
             parser.error("--listen needs a port from 0 to 65535")
+    if args.lease_socket is not None:
+        if args.engine != "sglang":
+            parser.error("--lease-socket is only for --engine sglang")
+        path = args.lease_socket
+        if (
+            not path.strip()
+            or path.endswith("/")
+            or "://" in path
+            or any(ord(c) < 32 or ord(c) == 127 for c in path)
+            or path.split("/")[-1] in {".", ".."}
+        ):
+            parser.error("--lease-socket needs a socket path")
+        args.lease_socket = Path(path)
+        if args.listen.startswith("unix://") and (
+            Path(args.listen.removeprefix("unix://")).resolve()
+            == args.lease_socket.resolve()
+        ):
+            parser.error("--lease-socket and --listen need separate sockets")
+    if not 0 <= args.lease_idle_timeout < math.inf:
+        parser.error("--lease-idle-timeout must be finite and nonnegative")
     if args.kv_events_endpoint is not None:
         if args.engine != "sglang":
             parser.error("--kv-events-endpoint is only for --engine sglang")
@@ -132,6 +163,8 @@ def _service(args: argparse.Namespace, profile: Profile) -> Service:
         policy=args.policy,
         model=profile.name,
         poll_interval_s=args.poll_interval,
+        lease_socket=args.lease_socket,
+        lease_idle_timeout_s=args.lease_idle_timeout,
     )
 
 
@@ -170,6 +203,13 @@ def main(argv: list[str] | None = None) -> None:
             if host.startswith("[") and host.endswith("]"):
                 host = host[1:-1]
             listen = {"host": host or "127.0.0.1", "port": int(port)}
+        if args.lease_socket is not None:
+            try:
+                args.lease_socket = stack.enter_context(
+                    bind_unix_socket(args.lease_socket)
+                )
+            except OSError as error:
+                sys.exit(f"cannot bind Unix socket {args.lease_socket}: {error}")
         uvicorn.run(
             create_app(_service(args, profile)),
             **listen,

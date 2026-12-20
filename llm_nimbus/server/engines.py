@@ -279,7 +279,11 @@ class Sglang(CacheEvents, Engine):
     async def flush(self) -> bool:
         """Empty the cache with `/flush_cache`, which the engine refuses while it
         holds a request, and the mirror with it."""
-        response = await self.upstream.http.post("/flush_cache")
+        try:
+            response = await self.upstream.http.post("/flush_cache")
+        except (httpx.HTTPError, OSError, asyncio.CancelledError):
+            self.clear()  # The engine may have flushed before its reply was lost.
+            raise
         if response.status_code != 200:
             return False
         self.clear()
@@ -307,6 +311,8 @@ class Sglang(CacheEvents, Engine):
         request_id: str,
         ids: Sequence[int],
         keep: Callable[[str], bool] | None = None,
+        *,
+        prompt_tokens: int | None = None,
     ) -> dict[str, Any]:
         """The id to send the request with: its own id, a hyphen, and eight random
         hex digits, new with each dispatch, so a request sent again never reuses
@@ -314,13 +320,15 @@ class Sglang(CacheEvents, Engine):
         begins with the one given, and none of these begins with another: the
         suffix's length is fixed, and no request id continues another with a
         hyphen. The engine refreshes the recurrent state its prompt matches, the
-        newest state point from now on."""
+        newest state point from now on, when the full prompt is known."""
         claim = self.unclaim(request_id)
         if self.states_only:
-            hashes = claim.hashes if claim is not None else prefix_hashes(ids)
-            _, end = self.estimate(hashes, len(ids))
-            if end is not None:
-                self.states.move_to_end(end)
+            length = claim.length if claim is not None else prompt_tokens
+            if length is None or len(ids) == length:
+                hashes = claim.hashes if claim is not None else prefix_hashes(ids)
+                _, end = self.estimate(hashes, len(ids))
+                if end is not None:
+                    self.states.move_to_end(end)
         rid = f"{request_id}-{uuid.uuid4().hex[:8]}"
         self.rids[request_id] = rid
         return {"rid": rid}
@@ -634,10 +642,10 @@ class LlamaCpp(Engine):
         startup probe; False while a slot runs a request or one waits for a slot."""
         if self.running or self.waiting:
             return False
-        for index in range(len(self.slots)):
-            await probe_request(self.upstream.http, index, self.random_ids(16))
         self.slots = [Slot() for _ in self.slots]
         self.claims, self.taken = {}, []
+        for index in range(len(self.slots)):
+            await probe_request(self.upstream.http, index, self.random_ids(16))
         return True
 
     # Slots ----------------------------------------------------------------------

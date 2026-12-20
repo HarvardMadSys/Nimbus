@@ -178,7 +178,7 @@ class Boundaries(unittest.TestCase):
                 [FirstToken(12.0, "a"), FirstToken(12.0, "b")],
                 [
                     FirstToken(22.0, "c"),
-                    Completion(21.0, "b", 1),
+                    Completion(22.0, "b", 1),
                     Step(22.0, ("c", "a")),
                 ],
             ],
@@ -260,6 +260,42 @@ class Requests(unittest.TestCase):
         delivery = Delivery(PROFILE, Heard(PROFILE))
         delivery.arrive(0.0, "a", 100, remote_ttft_ms=100.0)
         self.assertEqual(delivery.next_wake_ms(), 500.0 - 100.0 - 30.0)
+
+    def test_cancelling_delivers_only_that_streams_buffered_tokens(self) -> None:
+        delivery = Delivery(PROFILE, "fcfs", step_window_ms=10.0)
+        for request in ("a", "b"):
+            delivery.arrive(0.0, request, 100)
+            delivery.tokens(100.0, request, 2)
+        delivery.cancel(101.0, "a")
+        summary = delivery.settle("a", ended="cancelled")
+        self.assertEqual((summary.first_token_ms, summary.output_tokens), (100.0, 2))
+        self.assertEqual(summary.completion_ms, 101.0)
+        self.assertFalse(summary.ttft_miss or summary.tpot_miss)
+        self.assertEqual(delivery.requests["b"].generated, 0)
+        self.assertEqual(delivery.next_wake_ms(), 110.0)
+        self.assertEqual(delivery.poll(110.0), Delivered((), ()))
+        self.assertEqual(delivery.requests["b"].generated, 2)
+        self.assertEqual(delivery.snapshot().decodes, 1)
+
+    def test_an_observation_does_not_move_the_boundary_clock_back(self) -> None:
+        delivery = Delivery(PROFILE, "fcfs", step_window_ms=10.0)
+        delivery.arrive(0.0, "a", 100)
+        delivery.arrive(550.0, "b", 100)
+        delivery.tokens(560.0, "a", 1, observed_ms=490.0)
+        delivery.flush(562.0)
+        self.assertEqual(delivery.requests["a"].first_token_ms, 490.0)
+        self.assertEqual(delivery.snapshot().now_ms, 562.0)
+        self.assertEqual(delivery.router.boundary_ms, 562.0)
+        delivery.tokens(600.0, "a", 2, observed_ms=530.0, last_ms=595.0)
+        delivery.complete(603.0, "a", 3, observed_ms=596.0)
+        delivery.poll(610.0)
+        summary = delivery.settle("a")
+        self.assertEqual(
+            (summary.first_token_ms, summary.completion_ms), (490.0, 596.0)
+        )
+        self.assertFalse(summary.ttft_miss)
+        self.assertTrue(summary.tpot_miss)
+        self.assertEqual(summary.tpot_overrun_ms, 5.0)
 
     def test_an_id_still_held_is_refused(self) -> None:
         """Until it is settled, and until its tokens are delivered."""

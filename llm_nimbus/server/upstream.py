@@ -476,14 +476,14 @@ class Upstream:
                 connection = await self._connect()
             before = connection.bytes_received
             protocol = connection.h11
-            connection.transport.write(
-                protocol.send(request)
-                + protocol.send(h11.Data(data=payload))
-                + protocol.send(h11.EndOfMessage())
-            )
-            if sent is not None:
-                sent(self.now_ms())
             try:
+                if sent is not None:
+                    sent(self.now_ms())
+                connection.transport.write(
+                    protocol.send(request)
+                    + protocol.send(h11.Data(data=payload))
+                    + protocol.send(h11.EndOfMessage())
+                )
                 while True:
                     event, _ = await connection.next_event()
                     if isinstance(event, h11.Response):

@@ -305,6 +305,19 @@ class CacheMirror(unittest.TestCase):
         self.assertEqual(cached([10, 11, 20, 21, 22, 23, 24]), 6)
         self.assertEqual(cached([11, 10, 12, 13]), 0)
 
+    def test_partial_ids_reuse_only_whole_known_pages_before_the_last_token(
+        self,
+    ) -> None:
+        ids = [10, 11, 20, 21]
+        self.assertEqual(self.engine.cached_prefix(ids, prompt_tokens=4), 2)
+        self.assertEqual(self.engine.cached_prefix(ids[:3], prompt_tokens=6), 2)
+        self.assertEqual(self.engine.claim("r", ids, prompt_tokens=6), 4)
+        self.engine.apply([removed([3, 4])])
+        self.assertEqual(self.engine.lost(), [("r", 2)])
+        with self.assertRaises(ValueError):
+            self.engine.claim("bad", ids, prompt_tokens=3)
+        self.assertNotIn("bad", self.engine.claims)
+
     def test_a_fully_cached_prompt_of_whole_pages_recomputes_its_last_page(
         self,
     ) -> None:
@@ -420,6 +433,35 @@ class RecurrentMirror(unittest.TestCase):
         self.engine.apply([run(21, None, (5, 6))])
         self.assertEqual(self.engine.cached_prefix([1, 2, 9]), 2)
         self.assertEqual(self.engine.cached_prefix([3, 4, 9]), 0)
+
+    def test_a_full_prompt_with_prompt_tokens_refreshes_its_matched_state(self) -> None:
+        engine = self.engine
+        engine.state_capacity = 3
+        engine.apply([run(i, None, (i,)) for i in range(1, 4)])
+        self.assertEqual(engine.claim("waiting", [2, 9]), 1)
+        lost = []
+        engine.on_lost = lambda: lost.extend(engine.lost())
+        asyncio.run(engine.acquire("grant", [1, 9], prompt_tokens=2))
+        engine.apply([run(4, None, (4,))])
+        self.assertEqual(engine.cached_prefix([1, 9]), 1)
+        self.assertEqual(engine.cached_prefix([2, 9]), 0)
+        self.assertEqual(lost, [("waiting", 0)])
+
+    def test_a_partial_match_keeps_existing_states_without_promoting_the_prefix(
+        self,
+    ) -> None:
+        engine = self.engine
+        engine.state_capacity = 3
+        engine.apply([run(1, None, (1,)), run(2, None, (2,)), run(3, 1, (3,))])
+        self.assertEqual(engine.claim("waiting", [2, 0]), 1)
+        self.assertEqual(engine.claim("unknown", [1], prompt_tokens=3), 1)
+        asyncio.run(engine.acquire("unknown", [1], prompt_tokens=3))
+        engine.apply([run(4, None, (4,))])
+        self.assertEqual(engine.cached_prefix([1, 0]), 0)
+        self.assertEqual(engine.cached_prefix([2, 0]), 1)
+        self.assertEqual(engine.cached_prefix([1, 3, 0]), 2)
+        self.assertEqual(engine.lost(), [])
+        self.assertEqual(list(engine.claims), ["waiting"])
 
     def test_a_waiting_request_counts_on_less_once_its_state_point_goes(self) -> None:
         self.engine.apply([run(1, None, (1, 2, 3, 4))])

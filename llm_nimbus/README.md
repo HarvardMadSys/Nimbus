@@ -63,8 +63,8 @@ them. `Delivery` keeps them, on its caller's clock:
   a step.
 - A boundary reaches the Router as one batch, in a fixed order: first tokens,
   then completions, then one `Step` that names each resident once for every
-  token it produced. The batch's first tokens and its `Step` carry the time the
-  boundary is delivered.
+  token it produced. All three events carry the time the boundary is delivered.
+  The resident's pace counts from the first token's observation.
 - A chunk may carry several tokens. A response's first is its first token, and
   the rest count toward the `Step`. A report of no tokens counts for nothing.
 - A request has at most one pending timer of each kind, and a later `SetTimer`
@@ -106,6 +106,15 @@ Then, for each request, the host:
 - once the request has ended, a local one in `on_settled` and any other after
   the call that ended it, calls `settle(request_id, token_ms)`, which returns
   its `Summary`, with its decision label and SLO outcome, and releases it.
+  A local stream can omit `token_ms` to use the observations already reported.
+
+For a delayed local report, pass `observed_ms` to `tokens`, `complete` or
+`cancel` on the same monotonic clock. For a count gathered over an interval,
+`tokens` spreads it from `observed_ms` to `last_ms` and returns the stream's
+list of arrival times. Treat that list as read-only. Cancelling before the
+boundary counts what the stream has already produced. At shutdown,
+`Nimbus.flush()` delivers the gathered boundary at the current time and
+leaves future timers alone.
 
 A host may take a request as a `Lease` instead, an async context that
 admits it and returns once the Router routes it:
