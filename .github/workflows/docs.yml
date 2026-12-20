@@ -20,6 +20,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.1
         with:
@@ -28,10 +29,13 @@ jobs:
         with:
           python-version: "3.14"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
-      - run: uv sync --locked --group docs
       - name: Build the site, failing on any warning
-        run: uv run --locked mkdocs build --strict
+        run: uv run --locked --only-group docs mkdocs build --strict
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        if: >-
+          github.ref == 'refs/heads/main'
+          && github.event_name != 'pull_request'
+          && vars.PUBLISH_DOCS == 'true'
         with:
           path: site
 
@@ -46,6 +50,7 @@ jobs:
       && vars.PUBLISH_DOCS == 'true'
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write

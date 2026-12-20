@@ -13,33 +13,51 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  quality:
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        suite: [core, server]
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: "3.14"
+          python-version: "${{ matrix.python-version }}"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - run: uv sync --locked
-      - run: uv run --locked ruff check .
-      - run: uv run --locked ruff format --check .
-      - name: The library's suite
-        run: uv run --locked python -m unittest discover -s tests/core -t .
-      - name: The server's suite
-        run: uv run --locked python -m unittest discover -s tests/server -t .
+      - name: Lint and check formatting
+        if: matrix.suite == 'core' && matrix.python-version == '3.14'
+        run: |
+          uv run --locked ruff check .
+          uv run --locked ruff format --check .
+      - run: uv run --locked python -m unittest discover -s tests/${{ matrix.suite }} -t .
       - name: Run the offline examples
+        if: matrix.suite == 'core'
         run: |
           uv run --locked python -m examples.simulation
           uv run --locked python -m examples.gateway
           uv run --locked python -m examples.engine
           uv run --locked python -m examples.standalone --help
 
-  wheel:
-    needs: quality
+  # Branch protection requires a single quality check across all test jobs.
+  quality:
+    needs: test
+    if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.test.result }}" = success
+
+  wheel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
