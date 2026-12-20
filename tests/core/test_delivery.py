@@ -360,6 +360,30 @@ class Requests(unittest.TestCase):
         )
         self.assertEqual(delivery.completed, 1)
 
+    def test_settle_distinguishes_an_explicit_empty_token_list_from_none(self) -> None:
+        delivery = Delivery(PROFILE, "fcfs", step_window_ms=2.0)
+        delivery.arrive(0.0, "a", 100)
+        delivery.tokens(100.0, "a", 1)
+        delivery.complete(120.0, "a", 1)
+        delivery.poll(122.0)
+        summary = delivery.settle("a", [])
+        self.assertTrue(summary.ttft_miss)
+
+    def test_timed_router_guards_released_or_completed_requests(self) -> None:
+        delivery = Delivery(PROFILE, "fcfs", step_window_ms=2.0)
+        delivery.arrive(0.0, "a", 100)
+        delivery.tokens(100.0, "a", 1)
+        delivery.complete(120.0, "a", 3)
+        delivery.poll(122.0)
+        delivery.router.handle(Cancel(125.0, "a"))
+        self.assertEqual(delivery.requests["a"].output_tokens, 3)
+        delivery.router.release("a")
+        self.assertIn("a", delivery.router.token_ms)
+        delivery.router.handle(FirstToken(130.0, "a"))
+        delivery.router.handle(Cancel(131.0, "a"))
+        delivery.release("a")
+        self.assertNotIn("a", delivery.router.token_ms)
+
 
 class Shell(unittest.TestCase):
     """Nimbus on a real event loop: a cutoff 10 ms after arrival, past a provider

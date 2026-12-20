@@ -2195,3 +2195,93 @@ class Leases(unittest.IsolatedAsyncioTestCase):
         await until(lambda: not service.leases)
         (record,) = service.telemetry.records
         self.assertEqual((record.decision, record.output_tokens), ("admitted", 1))
+
+    async def test_decline_budget_includes_telemetry_write(self) -> None:
+        service = await self.start(service_for("all_remote"))
+        now = service.now_ms
+
+        def clock():
+            return now() + (60 if service.telemetry.records else 0)
+
+        async with LeaseClient(self.path) as client:
+            with mock.patch.object(service, "now_ms", clock):
+                decline = await client.acquire(
+                    ids=[1], elapsed_ms=PROFILE.slo.ttft_fixed_ms - 35
+                )
+        self.assertIsInstance(decline, DeclinedFrame)
+        self.assertGreater(decline.deadline_mono_ns, 0)
+        self.assertLess(decline.ttft_left_ms, -15)
+
+    async def test_observe_checks_expiry_once_and_validates_the_total(self) -> None:
+        await self.start()
+        async with LeaseClient(self.path) as client:
+            lease = await client.acquire(ids=[1])
+            lease.sent()
+            with self.assertRaises(ValueError):
+                lease.observe(2**64)
+            end = lease.expires_mono_ns
+            with mock.patch.object(leases, "time") as clock:
+                clock.monotonic_ns.side_effect = [end - 1, end + 1, end + 2]
+                self.assertEqual(lease.observe(1), 1)
+                with self.assertRaisesRegex(ConnectionError, "lease expired"):
+                    lease.observe(1)
+            with self.assertRaises(ValueError):
+                lease.observe(2**64 - 1)
+            lease.complete(1)
+
+    async def test_revoked_and_settled_leases_stop_reporting(self) -> None:
+        service = await self.start()
+        async with LeaseClient(self.path) as client:
+            revoked = await client.acquire(ids=[1])
+            service.leases[revoked.request_id].expire()
+            await until(lambda: not revoked.is_open)
+            settled = await client.acquire(ids=[2])
+            settled.observe(2)
+            settled.complete(2)
+            with mock.patch.object(client, "_send") as send:
+                for lease in (revoked, settled):
+                    lease.first_token(3)
+                    lease.progress(4)
+                    lease.complete(4)
+                    lease.release()
+                send.assert_not_called()
+            self.assertEqual((revoked._total, settled._total), (0, 2))
+        settled.complete(2)
+        settled.release()
+
+    async def test_complete_while_renewal_is_in_flight(self) -> None:
+        service = await self.start()
+        async with LeaseClient(self.path) as client:
+            lease = await client.acquire(ids=[1])
+            entry = service.leases[lease.request_id]
+            old = lease.expires_mono_ns
+            client.writer.transport.pause_reading()
+            try:
+                lease.first_token(1)
+                await until(lambda: entry.deadline_ns > old)
+                with mock.patch.object(leases, "time") as clock:
+                    clock.monotonic_ns.return_value = old
+                    self.assertTrue(lease.expired)
+                    lease.complete(2)
+            finally:
+                client.writer.transport.resume_reading()
+            await until(lambda: not service.leases)
+        (record,) = service.telemetry.records
+        self.assertEqual((record.decision, record.output_tokens), ("admitted", 2))
+
+    async def test_stop_cleans_up_after_connection_failure(self) -> None:
+        service = await self.start()
+        server = service.lease_server
+        run = leases._Connection.run
+
+        async def fail_on_close(connection, reader):
+            await run(connection, reader)
+            raise RuntimeError("unexpected connection failure")
+
+        with mock.patch.object(leases._Connection, "run", fail_on_close):
+            async with LeaseClient(self.path):
+                with self.assertLogs("nimbus", level="ERROR") as logs:
+                    await service.stop()
+        self.assertIn("lease connection task failed", logs.output[0])
+        self.assertTrue(server.watchdog.done())
+        self.assertFalse(self.path.exists())
