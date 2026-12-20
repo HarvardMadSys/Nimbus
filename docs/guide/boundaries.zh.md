@@ -1,50 +1,83 @@
-# 能力边界
+# 接入指南
 
-`llm_nimbus` 刻意保持极窄的职责范围，以确保核心库零第三方依赖、完全确定性。本页明确
-说明这个库**不做什么**，以及嵌入它的宿主必须承担哪些义务。
+接入 Nimbus 时，先看谁负责把请求发到云端。一般是网关，也可以是应用本身。
+云端密钥就放在发请求的那一端。
 
-## 选择接入方式
+如果已经[单独启动了 Nimbus](#standalone)，下面介绍网关怎么处理它的响应。
+如果打算在网关或引擎里直接调用 Python 库，可以跳到[进程内接入](#embed)。
 
-| 运行位置 | 接口 | 调用方职责 |
-| --- | --- | --- |
-| 网关内 | [`Nimbus.lease()`](../reference/api.md) | 按决策调用本地引擎或云端，逐块上报新增的 token 数。 |
-| 本地引擎的 HTTP 服务内 | [`Nimbus.lease()`](../reference/api.md) | 在本地生成并上报 token，或在生成前向网关返回 `409 nimbus_declined`。 |
-| 自行管理时钟和定时器的宿主内 | [`Delivery`](../reference/api.md) | 提供时间戳、推进定时器并执行分发。 |
-| 独立进程，通过 HTTP 接入 | [流式 HTTP](server.md#gateway-http-contract) | 从 Nimbus 读取本地响应流，仅在收到 `409 nimbus_declined` 时调用云端。 |
-| 独立进程，通过 Unix socket 接入（仅限 SGLang） | [`LeaseClient.acquire()`](server.md#streaming-directly-from-sglang) | 同机网关向 Nimbus 申请准入，获准后直接从 SGLang 读取响应流，用 `lease.observe(count)` 上报新增的 token 数。 |
+## Standalone · 独立服务 { #standalone }
 
-云端凭据始终由网关或应用管理。使用 `LeaseClient` 时，网关仅在收到
-`DeclinedFrame` 后调用云端。收到 `AcquireError` 时按请求错误处理。
+### 通过 HTTP 接入 { #http }
 
-## `llm_nimbus` 不做什么
+按 [SGLang](sglang.md) 或 [llama.cpp](llama-cpp.md) 教程启动 Nimbus 后，
+把网关里的本地推理地址改成 `http://127.0.0.1:8000/v1`。如果改过 `--listen`，这里也要跟着改。
 
-- **不做网络传输，也不调云端 API。** 基础库不建 socket、不读 API Key、不发 HTTP、
-  不解析 SSE。即便是可选的 `llm_nimbus.server` 也不调用任何云端 API：它只对接本地引擎，
-  用 `transformers` 按 profile 的 `name`（Hugging Face 模型名或本地路径）加载分词器与
-  chat 模板，并将拒单决定返回给调用方。
-- **不做分词与模板渲染。** 核心库只接收精确的整数 token 长度，不处理原始文本或对话消息。
-- **不改推理引擎内核。** Nimbus 是在引擎门外工作的请求级调度器，批处理、分块与显存
-  分配仍由引擎自行管理。
-- **不做跨进程状态共享或多引擎池化。** 一个 `Delivery` / `Nimbus` 实例在单进程内对应
-  一台本地引擎，重启不持久化状态。
-- **不做鉴权、计费或多云选路。** 若需要多租户鉴权、配额、计费或多云厂商选择，请在外层
-  配合网关使用。
+网关要保留原始请求，发给 Nimbus 时设置 `stream: true`。接下来怎么做，取决于 Nimbus 返回的结果。
 
-## 宿主必须履行的 7 项契约
+| Nimbus 返回什么 | 网关怎么处理 |
+| --- | --- |
+| `200` | 把本地 SSE 流转发给用户。如果中途出错，直接报错，不要把请求再发一遍。 |
+| `409` 且 `error.type == "nimbus_declined"` | 可以把原始请求发到云端一次。只带云端 API 需要的请求头。 |
+| 其他 `409`、`400`、超时或断连 | 按错误处理。不要自动转到云端。 |
 
-为了让 Certified Commitment 的推演准确可信，嵌入 `llm_nimbus` 的宿主需要保证：
+[standalone.py](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/standalone.py)
+分别用两个 HTTP 客户端访问 Nimbus 和云端。先确认本地能正常返回流式响应，再在应用里设置 `PROVIDER_API_KEY`。
 
-1. **精确的输入 token 数**：请求到达时使用引擎同款分词器与 chat template 计算。
-2. **前缀缓存命中数与失效通知**：到达时传入 `cached_tokens`（或保守传 `0`），并在
-   排队期间前缀被淘汰缩水时调用 `cache_lost(...)`。
-3. **报告流式输出并释放请求**。使用 `Lease` 时，对自己转发的每个本地或远端响应块
-   调用 `lease.tokens(count)`。引擎拒绝请求时直接退出上下文，无需上报 token。
-   退出上下文时自动结算。使用回调或 `Delivery` 时，
-   宿主需按 [Python API](../reference/api.md) 的说明报告首字、完成或取消事件，
-   并在请求结束后调用 `settle` 或 `release`。
-4. **独占本地引擎且同机部署**：不能有其他调用方绕过 Nimbus 直接向这台 GPU 发请求。
-5. **收到 `Dispatch` 立即写出**：尽量在事件循环同一轮发往目标路由（注意：`Lease` 对
-   排队后放行的请求会晚一轮事件循环）。
-6. **使用同配置标定过的 Profile**：引擎、模型、GPU 与启动参数必须与标定产物严格一致。
-7. **统一单调时钟**：传入的所有时间参数（`now_ms`、`received_ms`、`due_ms`）必须来自
-   同一个单调时钟，不得混入墙上时钟。
+在[仓库根目录](installation.md#run-a-simulation)运行下面的命令。需要安装 `httpx`（`[server]` 已包含）。
+把 `--provider` 换成实际的云端地址，`--model` 填两端都能识别的模型名。**调用云端可能产生费用。**
+
+```bash
+python -m examples.standalone --model Qwen/Qwen3.6-35B-A3B-FP8 \
+  --provider https://provider.example/v1
+```
+
+如果请求在网关里已经等了 80 毫秒，就把 [`X-Nimbus-Elapsed-Ms`](server.md#request-headers) 设为 `80`。
+Nimbus 会从首个 token 的时间预算里扣掉这 80 毫秒。网关如果能实时估算云端首个 token 的延迟，
+还可以通过 `X-Nimbus-Remote-TTFT-Ms` 把这个值传给 Nimbus。
+
+### 用租约直连 SGLang { #leases }
+
+网关和 SGLang 在同一台机器上时，网关可以先通过 Unix socket 向 Nimbus 申请租约。
+拿到租约后，网关就能通过 HTTP 直接读取 SGLang 的响应，数据不用再经过 Nimbus。
+
+每个工作进程只需创建一个 [`LeaseClient`](../reference/leases.md)。
+收到 `DeclinedFrame` 才可以转到云端，收到 `AcquireError` 要按请求错误处理。
+如果用的是 llama.cpp，请走上面的 HTTP 接口。
+
+## Gateway 与 Engine · 进程内接入 { #embed }
+
+在网关或引擎里都可以直接调用 [`Nimbus.lease()`](../reference/api.md)。
+同一台引擎的请求要在同一个 asyncio 事件循环里共用一个 `Nimbus` 实例。
+
+两种接法最大的区别在于谁来处理 `remote`。下面两个示例都可以离线运行。
+
+| Nimbus 放在哪里 | 如果 `lease.route == "remote"` |
+| --- | --- |
+| [网关](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/gateway.py) | 网关直接调用云端 API。和处理本地响应一样，每收到一块就上报新增的 token 数。 |
+| [引擎的 HTTP 服务](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/engine.py) | 引擎在生成前返回 `409 nimbus_declined`，让上游网关调用云端。 |
+
+如果你的程序自己管理时钟和定时器，可以用 [`Delivery`](../reference/api.md) 处理调度事件。
+
+### 你的程序还需要做什么
+
+Nimbus 负责调度。分词、收发数据、鉴权和计费仍由你的程序处理。接入时有几个地方容易出错。
+
+- **让 Nimbus 看到完整的负载。** 把 Nimbus 和引擎部署在同一台机器上。发给这台引擎的所有请求都要先经过 Nimbus，包括拿到租约后直连引擎的请求。
+- **用实际部署的配置做标定。** 模型、GPU、引擎或启动参数变了，都要重新标定。
+- **算准输入长度。** 使用和引擎相同的分词器和对话模板。把能复用的前缀长度传给 `cached_tokens`。不确定时可以填 `0`。排队期间如果有一部分前缀被淘汰，用 `cache_lost(...)` 更新剩余的缓存长度。
+- **及时发出请求。** 用回调或 `Delivery` 时，收到 `Dispatch` 后尽量在这一轮事件循环里就发出请求。用 `Lease` 时，排过队的请求会晚一轮被唤醒。
+- **用同一个时钟。** `now_ms`、`received_ms` 和 `due_ms` 都要取自同一个单调时钟。不要混用系统日期时间。
+
+处理响应时，用 `Lease` 的程序每收到一块就调用 `lease.tokens(count)`。
+引擎如果没接下请求，直接退出上下文即可，不用上报 token。退出时 Nimbus 会自动结算。
+用回调或 `Delivery` 的程序要按 [Python API](../reference/api.md) 的说明上报首个 token、完成或取消事件，
+最后调用 `settle` 或 `release`。
+
+## 平台集成 { #integrations }
+
+[HybridInference 接入教程](https://www.hybridinference.org/tutorial/#nimbus)演示了一个完整的例子。
+Nimbus 判断本地能不能接下请求，HybridInference 负责在需要时调用云端。
+
+注意端口。HybridInference 的示例用 `8001`，本站的示例用 `8000`。
+网关里填写的端口要和 Nimbus 实际监听的端口一致。

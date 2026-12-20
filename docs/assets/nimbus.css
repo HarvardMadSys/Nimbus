@@ -11,11 +11,106 @@
   --md-typeset-a-color:  #FF8A9B;
 }
 
-.md-typeset .grid.cards > ul > li {
-  display: flex;
-  flex-direction: column;
+/* Keep the section tabs above the content on tablets, too. */
+@media screen and (min-width: 42em) {
+  .md-tabs {
+    display: block;
+  }
+
+  /* Keep identifiers intact while allowing breaks at spaces and hyphens. */
+  .md-typeset td:first-child code {
+    overflow-wrap: normal;
+    word-break: normal;
+  }
 }
 
-.md-typeset .grid.cards > ul > li > p:last-child {
-  margin-top: auto;
+@media screen and (min-width: 76.25em) {
+  .md-nav--lifted .md-nav[data-md-level="2"] {
+    padding-inline-start: .7rem;
+  }
+
+  /* Keep Changelog visible below the active section. */
+  .md-nav--lifted > .md-nav__list > .md-nav__item:last-child {
+    display: block;
+    margin-top: .9rem;
+    padding-top: .35rem;
+    border-top: 1px solid var(--md-default-fg-color--lightest);
+  }
+}
+
+.nimbus-home {
+  max-width: 38rem;
+  margin-inline: auto;
+}
+
+.md-typeset .nimbus-home h1 {
+  color: var(--md-default-fg-color);
+  font-weight: 650;
+  margin-bottom: .5em;
+}
+
+.md-typeset .nimbus-modes ul {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.1rem;
+  list-style: none;
+  margin: 1.25rem 0;
+}
+
+.md-typeset .nimbus-modes ul li {
+  margin: 0;
+  padding: 0;
+}
+
+.nimbus-modes li p {
+  margin: 0;
+}
+
+.nimbus-modes li a {
+  font-weight: 650;
+}
+
+.nimbus-modes li p + p {
+  margin-top: .25rem;
+  font-size: .74rem;
+  line-height: 1.5;
+}
+
+.md-typeset .nimbus-home .md-button {
+  margin: .15rem .35rem .15rem 0;
+  padding: .45em 1em;
+  font-size: .9em;
+}
+
+.md-typeset .nimbus-overview,
+.md-typeset .nimbus-internals {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 33rem;
+  margin: 1.5rem auto;
+}
+
+.md-typeset .nimbus-internals {
+  max-width: 27rem;
+}
+
+@media screen and (max-width: 38em) {
+  .md-typeset .nimbus-modes ul {
+    grid-template-columns: 1fr;
+    gap: .75rem;
+  }
+}
+
+@media screen and (max-width: 32em) {
+  .md-typeset .nimbus-home .md-button {
+    display: block;
+    margin: .5rem 0;
+    text-align: center;
+  }
+
+  .md-typeset pre > code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
 }

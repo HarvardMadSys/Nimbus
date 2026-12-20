@@ -1,49 +1,37 @@
 # 引擎标定（Calibration）
 
-Certified Commitment 依赖一份针对当前**引擎、模型、GPU 与启动参数**精确标定的**步长模型
-（Step Model）**。标定流程会对空闲引擎执行一组 prefill/decode 静态批扫描，拟合线性步长
-系数，按残差 P95 计算保守余量，并在留出样例（Holdout）上实时校验通过后输出 JSON 格式的
-`Profile`。
+同一条请求，换一张 GPU 或改一下批处理参数，耗时就可能不同。
+标定就是让 Nimbus 在你实际使用的引擎上测一遍，看看处理一批输入（prefill）和生成下一批 token（decode）分别需要多久。
 
-## 命令行一键标定（`[server]` extra）
+Nimbus 会在空闲引擎上跑一组不同大小的批次，用测得的耗时拟合线性模型（`StepModel`），
+再根据预测误差的第 95 百分位数留出余量。[默认调度策略](commitment.md)靠这个模型判断新请求要等多久，以及会不会拖慢已有请求。
 
-按[准入服务指南](server.md)启动本地引擎，保持与实际部署相同的参数。
-只有线上使用 SGLang 混合批处理时才开启 `--enable-mixed-chunk`。
-标定会清空缓存，运行期间请确保引擎**没有其他流量**。
+## 用命令行标定 { #server-extra }
 
-=== "SGLang（Coding 场景）"
+安装 `llm-nimbus[server]`，按 [SGLang](sglang.md) 或 [llama.cpp](llama-cpp.md) 教程启动引擎。
+模型、GPU 和启动参数要跟实际部署时一致。如果线上 SGLang 开了混合批处理，标定时也要加上 `--enable-mixed-chunk`。
 
-    ```bash
-    python -m llm_nimbus.server.calibrate \
-      --workload coding \
-      --engine sglang \
-      --engine-url http://127.0.0.1:30000 \
-      --model Qwen/Qwen3.6-35B-A3B-FP8 \
-      --profile onprem-coding-prefill-prio.json
-    ```
+**标定会清空缓存。** 开始前先暂停其他流量，直到验证结束。
 
-=== "llama.cpp（Coding 场景）"
+=== "SGLang"
 
-    ```bash
-    python -m llm_nimbus.server.calibrate \
-      --workload coding \
-      --engine llama.cpp \
-      --engine-url http://127.0.0.1:30000 \
-      --model openai/gpt-oss-20b \
-      --profile personal-coding.json
-    ```
+    --8<-- "docs/snippets/deploy.md:fit-sglang"
 
-只有通过验证才会写入 `<profile>.json`。留出样例的误差中位数不得超过 15%，
-混合批处理引擎还需在验证时能观测到混合批次的执行过程。
-可在 `provenance.validation` 中查看验证结果。
+=== "llama.cpp"
 
-`<profile>.measurements.jsonl` 保存测量记录。`--rows <file>` 可复用已有数据
-拟合模型。仍需保持引擎空闲，程序会实时验证留出样例，必要时补测混合批次。
+    --8<-- "docs/snippets/deploy.md:fit-llama"
 
-## 代码内调用标定（`[calibrate]` extra）
+拟合完成后，Nimbus 会再跑一组没参与拟合的样本，检查预测耗时和实测值相差多少。
+只有误差中位数不超过 15% 才会写入 `<profile>.json`。如果引擎开启了混合批处理，
+验证时还得实际观察到混合批次。验证结果保存在 `provenance.validation`。
 
-直接嵌入 `llm_nimbus` 的自研宿主，可以传入自己的引擎适配器对象跑标定，使拟合截距自动
-包含宿主自身的派发延迟：
+每次测量的原始记录都在 `<profile>.measurements.jsonl` 里。用 `--rows <file>` 可以复用这些记录重新拟合。
+验证时仍然需要一台空闲的引擎，必要时还会补测混合批次。
+
+## 在 Python 里标定 { #calibrate-extra }
+
+如果你的程序直接调用 `llm_nimbus`，可以安装 `llm-nimbus[calibrate]`，把自己的引擎适配器传给 `calibrate()`。
+这样，程序发出请求所花的时间也会算进模型的固定开销里。
 
 ```python
 from pathlib import Path
@@ -64,23 +52,29 @@ async def calibrate_coding(engine, vocab_size, out: Path):
     )
 ```
 
-`llm_nimbus.calibrate` 本身不建任何网络连接，全部探针均通过宿主实现的 `Engine`、
-`Client`、`Chunk` 和 `Usage` 协议发出。
+`llm_nimbus.calibrate` 通过你实现的 `Engine`、`Client`、`Chunk` 和 `Usage` 接口发送测试请求，
+不会另建网络连接。
 
-## 补填 SLO 与远端配置
+## 设置延迟目标和云端参数 { #filling-in-slos-and-provider-defaults }
 
-全新生成的 profile 只写入引擎步长模型与默认 TPOT，TTFT 预算与远端配置留空，服务启动前
-需按需填写：
+第一次标定后，配置文件里有本地引擎的耗时模型和默认的 TPOT 目标。
+启动服务前，你还要填好首个 token 的时间预算和云端延迟。
 
-- **`slo`**：填写 `ttft_fixed_ms`、`ttft_per_token_ms`、`ttft_threshold_tokens`、
-  `tpot_ms` 以及 `output_allowance_tokens`（默认 `4096`）。未填 TTFT 预算时服务会拒绝启动。
-- **`provider`**：
-    - `stream_ms_per_token`：远端路由的平均吐字间隔（若慢于 `slo.tpot_ms`，请求将不设 cutoff）。
-    - `margin_ms`：退回、派发与网络余量（默认 `30.0` ms）。
-    - `ttft_fixed_ms` 与 `ttft_per_input_token_ms`：调用方既没传 `X-Nimbus-Remote-TTFT-Ms`、
-      也没传远端延迟线请求头时的兜底远端延迟线；若留为 `0`，则每个请求都必须带上其中一种
-      （见[准入服务](server.md#request-headers)）。
+**在 `slo` 里设置延迟目标。** 首个 token 的时间预算由 `ttft_fixed_ms`、`ttft_per_token_ms` 和
+`ttft_threshold_tokens` 一起决定。预算为零时，服务无法启动。
+`tpot_ms` 是后续 token 的平均输出间隔目标。`output_allowance_tokens` 控制每条请求预留的输出空间，默认是 `4096`。
 
-重新标定同一工作负载时，命令行会自动读取已有的配置文件。使用 Python API 时，
-请像上例一样将旧配置作为 `seed` 传入，以保留 `slo`、`provider` 和已设置的
-`model_context_tokens`。传入 `seed=None` 会生成全新的配置。
+**在 `provider` 里填写云端的实测值。**
+
+- `stream_ms_per_token` 是云端平均每隔多少毫秒输出一个 token。如果它大于 `slo.tpot_ms`，Nimbus 就不设最晚转云时间。
+- `margin_ms` 是给请求退回、转发和网络传输留出的时间，默认 30 毫秒。
+- `ttft_fixed_ms` 是固定延迟，`ttft_per_input_token_ms` 是每多一个输入 token 增加的延迟。两者都填 `0` 时，每条请求都得用[请求头](server.md#request-headers)传入云端延迟估计值或这两个参数。
+
+例如，首个 token 要在 2 秒内返回，云端预计要花 300 毫秒，之后平均每 10 毫秒输出一个 token。
+把示例里的数字换成实际值，再用生成的 `serving.json` 启动 Nimbus。
+
+--8<-- "docs/snippets/deploy.md:timings"
+
+重新标定同一种工作负载时，命令行工具会自动读取已有配置。用 Python API 时，
+把原配置作为 `seed` 传入，就能保留 `slo`、`provider` 和之前设置的 `model_context_tokens`。
+如果想从头生成一份配置，传入 `seed=None` 即可。

@@ -1,45 +1,67 @@
-# API boundaries
+# Integration Guide
 
-`llm_nimbus` is deliberately narrow so the core library stays zero-dependency
-and deterministic. This page states what the library does **not** do and what
-any host embedding it must provide.
+Nimbus decides whether and when the local engine can serve a request.
+Your application or gateway keeps the provider credentials and handles
+remote requests. You can [run Nimbus as a service](#standalone) or
+[embed it in your gateway or engine](#embed).
 
-## Choose an integration
+## Standalone { #standalone }
 
-| Where Nimbus runs | Entry point | What the caller does |
-| --- | --- | --- |
-| In a gateway | [`Nimbus.lease()`](../reference/api.md) | Stream from the selected backend and report new tokens from each chunk. |
-| In an engine's HTTP server | [`Nimbus.lease()`](../reference/api.md) | Generate locally and report tokens, or return `409 nimbus_declined` to the gateway before generation. |
-| In a host with its own clock and timers | [`Delivery`](../reference/api.md) | Supply timestamps, advance timers, and apply dispatches. |
-| Separate server (HTTP) | [Streaming HTTP](server.md#gateway-http-contract) | Read the local stream from Nimbus. Call the provider only on `409 nimbus_declined`. |
-| Separate server (Unix socket, SGLang only) | [`LeaseClient.acquire()`](server.md#streaming-directly-from-sglang) | Ask Nimbus for admission from a gateway on the same host, then stream directly from SGLang and report new tokens with `lease.observe(count)`. |
+### Connect over HTTP { #http }
 
-The gateway or application keeps the provider credentials in every case.
-With `LeaseClient`, only a `DeclinedFrame` tells the gateway to call the
-provider. Handle an `AcquireError` as a request error.
+Start Nimbus beside [SGLang](sglang.md) or [llama.cpp](llama-cpp.md).
+Point the gateway's local route at Nimbus (`http://127.0.0.1:8000/v1` in these
+guides). Match the port to the one you set with `--listen`. Keep the original
+request and send it with `stream: true`.
 
-## What `llm_nimbus` does not do
+| Response | Gateway action |
+| --- | --- |
+| `200` | Relay the local SSE stream. Surface any subsequent stream error to the caller. |
+| `409` with `error.type == "nimbus_declined"` | Send the original request to your provider once. Use only the provider's headers. |
+| Other `409`, `400`, timeout or disconnect | Handle the error. None of these establishes that Nimbus declined the request. |
 
-- **No network transport or provider calls.** The base library never opens
-  sockets, reads API keys, sends HTTP requests, or parses SSE streams. Even the
-  optional `llm_nimbus.server` talks only to the local engine. It loads the
-  tokenizer and chat template with `transformers` from the Hugging Face name
-  or local path in the profile's `name` and returns declines to the caller.
-- **No tokenization or chat templating.** The core library takes exact integer
-  token counts, never raw messages or text.
-- **No engine internals modification.** Nimbus is a request-level scheduler
-  outside the engine; batching, chunking, and KV allocation remain the engine's
-  job.
-- **No cross-process state or multi-engine pooling.** One `Delivery` / `Nimbus`
-  instance tracks one local engine in one process; nothing is persisted across
-  restarts.
-- **No billing, auth, or multi-cloud selection.** Pair Nimbus with a gateway
-  when you need multi-tenant auth, quotas, or cloud provider selection.
+[standalone.py](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/standalone.py)
+implements this contract with two separate HTTP clients. After a successful
+local streaming test, set `PROVIDER_API_KEY` in the application environment.
+Run the following command from the [repository root](installation.md#run-a-simulation) with
+`httpx` installed (included in `[server]`). Replace the provider URL and use
+a model name accepted by both endpoints. A fallback can incur charges.
 
-## What a host owes the library
+```bash
+python -m examples.standalone --model Qwen/Qwen3.6-35B-A3B-FP8 \
+  --provider https://provider.example/v1
+```
 
-To make Certified Commitment's plans accurate, a host embedding `llm_nimbus`
-must:
+If the request waited at the gateway, report that time in
+[`X-Nimbus-Elapsed-Ms`](server.md#request-headers). Pass a live estimate of
+provider latency in `X-Nimbus-Remote-TTFT-Ms` when available.
+
+### Stream directly from SGLang { #leases }
+
+A gateway on the same host can request admission over a Unix socket and
+read the response directly from SGLang over HTTP. Reuse one
+[`LeaseClient`](../reference/leases.md) per worker.
+Only `DeclinedFrame` signals overflow. Handle `AcquireError` as an error.
+Use HTTP admission for llama.cpp.
+
+## Gateway and Engine { #embed }
+
+Call [`Nimbus.lease()`](../reference/api.md) in your own process. Share one `Nimbus` instance per
+engine on one asyncio event loop. Both examples use synthetic streams and
+run offline.
+
+| Where Nimbus runs | When `lease.route == "remote"` |
+| --- | --- |
+| [Gateway](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/gateway.py) | Open the provider stream and report new tokens just as you would for a local stream. |
+| [Engine HTTP server](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/engine.py) | Return `409 nimbus_declined` before generation. The upstream gateway calls the provider. |
+
+If your host manages its own clock and timers, use [`Delivery`](../reference/api.md)
+to drive scheduling.
+
+### Host responsibilities
+
+The core library handles scheduling. The host owns tokenization, transport,
+authentication and billing. For accurate scheduling, observe these constraints.
 
 1. **Exact prompt length in tokens** at arrival, computed with the engine's own
    tokenizer and chat template.
@@ -51,11 +73,17 @@ must:
    lease without reporting tokens. Context exit settles the request. Callback
    and `Delivery` hosts must [report stream events](../reference/api.md) and
    call `settle` or `release` when the request ends.
-4. **Exclusive engine ownership, colocated on the engine's host**—no other
-   sender may bypass Nimbus and push traffic directly to the GPU.
+4. **Exclusive engine ownership, colocated on the engine's host**—all traffic must pass through admission, including requests streamed under a lease.
 5. **Immediate dispatch** when `on_dispatch` / `Delivery` emits a `Dispatch`
    intent (note: `Lease` yields one event-loop turn for queued requests).
 6. **A calibrated profile** matching the exact engine, model, GPU, and launch
    flags (`llm_nimbus.calibrate` or `python -m llm_nimbus.server.calibrate`).
 7. **One monotonic clock** for all timestamps (`now_ms`, `received_ms`,
    `due_ms`); never mix wall-clock timestamps.
+
+## Platform integrations { #integrations }
+
+The [HybridInference tutorial](https://www.hybridinference.org/tutorial/#nimbus)
+shows how to use Nimbus for local admission while the gateway handles cloud
+fallback. The tutorial runs Nimbus on port `8001`. If you followed the deployment
+guides here, use `8000` for the gateway's local route instead.

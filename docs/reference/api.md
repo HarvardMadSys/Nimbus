@@ -21,7 +21,7 @@ import llm_nimbus
 | Router events | `Arrival`, `FirstToken`, `Step`, `Completion`, `Timer`, `Cancel`, `CacheLost` |
 | Router intents | `Dispatch`, `SetTimer` |
 | Internal policy action | `Mark` |
-| Policies & scoring | `make_policy`, `POLICIES`, `slo_outcome` |
+| [Policies](../guide/scheduling.md#policies) & scoring | `make_policy`, `POLICIES`, `slo_outcome` |
 | Offline testing | `ModeledEngine` |
 
 The package version is `llm_nimbus.__version__`, which is not in `__all__`.
@@ -40,31 +40,7 @@ clients and a `relay` coroutine. Each chunk's `count` is the number of new
 tokens on either route. The example assumes 420 ms to the first remote token.
 Call `nimbus.close()` at shutdown after all requests finish.
 
-```python
-import asyncio
-from pathlib import Path
-
-from llm_nimbus import Nimbus, Profile
-
-
-def start_driver(path):
-    profile = Profile.read(Path(path))
-    return Nimbus(profile, "certified_commit", loop=asyncio.get_running_loop())
-
-
-async def serve(nimbus, request_id, prompt_ids, request, engine, provider, relay):
-    async with nimbus.lease(
-        request_id, prompt_tokens=len(prompt_ids), remote_ttft_ms=420.0
-    ) as lease:
-        if lease.route == "local":
-            stream = engine.stream(prompt_ids)
-        else:
-            stream = provider.stream(request)
-        async for chunk in stream:
-            lease.tokens(chunk.count)
-            await relay(chunk)
-    return lease.summary
-```
+--8<-- "docs/snippets/embed.md:gateway"
 
 Leaving the `async with` block settles and releases the request automatically
 (marking `failed` on exception or `cancelled` on `asyncio.CancelledError`).
@@ -167,5 +143,5 @@ of `step_window_ms`.
 
 - `python -m llm_nimbus.server` (`llm_nimbus.server.service`: `Service`, `create_app`, `Declined`)
 - `python -m llm_nimbus.server.calibrate`
-- `llm_nimbus.server.leases` provides `LeaseClient`, `ClientLease`, `DeclinedFrame`, and `AcquireError` for [SGLang gateways](../guide/server.md).
+- `llm_nimbus.server.leases` provides `LeaseClient`, `ClientLease`, `DeclinedFrame`, and `AcquireError` for [SGLang gateways](leases.md).
 - `llm_nimbus.server.telemetry`: `Record`, `Telemetry`, `LatencyReadings`, `latency_readings`

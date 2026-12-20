@@ -3,6 +3,14 @@
 The llm-nimbus distribution: the library in `llm_nimbus/`, and in its server
 extra the router as a process, `llm_nimbus/server/`.
 
+## Unreleased
+
+- Renamed `fcfs_spillover` to `eager` and `fcfs_cutoff` to `lazy`. Update Python
+  calls and `--policy` arguments when upgrading. The old names are no longer
+  accepted. Both policies make the same routing decisions as before.
+- Removed `fcfs`, `all_remote`, and `greedy` from the Python library and the
+  server CLI. The server default remains `certified_commit`.
+
 ## 0.2.0, 2026-12-20
 
 - With `--engine sglang`, `--lease-socket` (`LeaseClient`) lets a gateway on
