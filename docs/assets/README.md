@@ -1,7 +1,7 @@
 # Brand Assets
 
-The README uses `nimbus.svg` on light backgrounds and `nimbus-white.svg` on
-dark backgrounds. The documentation header uses the white mark in both
+Use `nimbus.svg` on light backgrounds and `nimbus-white.svg` on dark
+backgrounds. The documentation header uses the white mark in both
 themes. `favicon.svg` has extra space between the two paths at small sizes.
 
 `harvard-seas.svg` is the official Harvard John A. Paulson School of

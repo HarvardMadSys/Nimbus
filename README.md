@@ -1,10 +1,4 @@
-<h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/HarvardMadSys/Nimbus/main/docs/assets/nimbus-white.svg">
-    <img src="https://raw.githubusercontent.com/HarvardMadSys/Nimbus/main/docs/assets/nimbus.svg" alt="" width="40" height="40" align="middle">
-  </picture>
-  Nimbus
-</h1>
+<h1 align="center">Nimbus</h1>
 
 <p align="center">
   <strong>SLO-aware scheduling for hybrid LLM inference</strong>
