@@ -1,4 +1,4 @@
-"""The sans-I/O Router on scripted events, with the trivial policies: deadlines,
+"""The sans-I/O Router on scripted events, with scripted arrivals: deadlines,
 cutoffs, timers, dispatch, state, the cached prefix, including one a waiting
 request loses, and requests past an engine's context shorter than the model's,
 which go to the provider before the policy sees them."""
@@ -38,7 +38,7 @@ class Hold(Policy):
 
 class Admission(unittest.TestCase):
     def test_arrival_sets_deadline_cutoff_and_timers(self) -> None:
-        r = router("all_remote")
+        r = router("eager", replace(PROFILE, kv_capacity_tokens=4_096))
         intents = r.handle(Arrival(1_000.0, "a", 1_000))
         state = r.requests["a"]
         self.assertEqual(state.ttft_deadline_ms, 1_500.0)
@@ -52,7 +52,7 @@ class Admission(unittest.TestCase):
         self.assertEqual(state.status, "remote")
 
     def test_a_cached_prefix_shortens_the_planned_prefill(self) -> None:
-        r = router("all_remote")
+        r = router("eager")
         r.handle(Arrival(0.0, "a", 1_000, cached_tokens=900))
         # 100 computed tokens: 10 ms of batch overhead and 1 ms of work.
         self.assertEqual(r.requests["a"].latest_local_ms, 500.0 - 11.0)
@@ -108,7 +108,7 @@ class Admission(unittest.TestCase):
         # The 500 ms budget less the provider's 600 ms line and 30 ms margin: the
         # cutoff falls 130 ms before the arrival, so its timer fires at once.
         slow = replace(PROFILE, provider=replace(PROFILE.provider, ttft_fixed_ms=600.0))
-        r = router("fcfs", slow)
+        r = router("eager", slow)
         intents = r.handle(Arrival(0.0, "a", 100))
         self.assertEqual(r.requests["a"].cutoff_ms, -130.0)
         self.assertIn(SetTimer(-130.0, "a", "cutoff"), intents)
@@ -117,7 +117,7 @@ class Admission(unittest.TestCase):
         slow = replace(
             PROFILE, provider=replace(PROFILE.provider, stream_ms_per_token=60.0)
         )
-        r = router("fcfs", slow)
+        r = router("eager", slow)
         intents = r.handle(Arrival(0.0, "a", 100))
         self.assertTrue(math.isinf(r.requests["a"].cutoff_ms))
         self.assertFalse(
@@ -173,9 +173,9 @@ class EngineContext(unittest.TestCase):
         self.assertEqual(r.requests["long"].status, "remote")
 
 
-class Fcfs(unittest.TestCase):
+class DispatchAtArrival(unittest.TestCase):
     def test_dispatches_local_at_arrival_and_books_the_prefill(self) -> None:
-        r = router("fcfs")
+        r = router("eager")
         intents = r.handle(Arrival(0.0, "a", 1_000))
         self.assertIn(Dispatch(("a",), "local"), intents)
         self.assertEqual(r.requests["a"].status, "dispatched")
@@ -190,7 +190,7 @@ class Fcfs(unittest.TestCase):
         # booked, the GPU is free from then: the next batch is booked from the
         # clock, so a run of batches that end early cannot push the booked
         # timeline ever further past it.
-        r = router("fcfs")
+        r = router("eager", replace(PROFILE, kv_capacity_tokens=12_000))
         r.handle(Arrival(0.0, "a", 1_000))
         r.handle(Arrival(0.0, "b", 1_000))
         self.assertEqual(r.gpu_free_ms, 40.0)
@@ -200,14 +200,21 @@ class Fcfs(unittest.TestCase):
         self.assertEqual(r.snapshot().gpu_free_ms, 25.0)
 
     def test_a_request_that_cannot_fit_goes_remote(self) -> None:
-        r = router("fcfs")
+        r = router("eager")
         intents = r.handle(Arrival(0.0, "big", 7_000))
         # 7,000 prompt tokens plus the 1,192 output tokens the context leaves fit the
         # context and the pool, so this one goes local; a prompt that fills the context
         # leaves no room for output and goes remote.
         self.assertIn(Dispatch(("big",), "local"), intents)
-        intents = router("fcfs").handle(Arrival(0.0, "huge", 8_192))
+        intents = router("eager").handle(Arrival(0.0, "huge", 8_192))
         self.assertIn(Dispatch(("huge",), "remote"), intents)
+
+    def test_a_request_too_large_for_the_entire_kv_pool_never_queues(self) -> None:
+        profile = replace(PROFILE, kv_capacity_tokens=4_096)
+        for policy in ("eager", "lazy"):
+            with self.subTest(policy=policy):
+                intents = router(policy, profile).handle(Arrival(0.0, "a", 1_000))
+                self.assertIn(Dispatch(("a",), "remote"), intents)
 
     def test_cutoff_after_the_first_token_is_ignored(self) -> None:
         r = router("lazy")
@@ -218,9 +225,8 @@ class Fcfs(unittest.TestCase):
 
 
 class Lazy(unittest.TestCase):
-    """FCFS behind the router that holds requests, on either engine: it releases one
-    batch at a time, once every request it released has its first token, and sends
-    one it still holds at its cutoff to the provider, never one it released."""
+    """Lazy releases batches in arrival order. Only requests still waiting
+    in the router can go remote at their cutoff."""
 
     # Whether the engine mixes, in each run of a test.
     ENGINES = (False, True)
@@ -297,7 +303,7 @@ class Lazy(unittest.TestCase):
 
     def test_a_request_that_does_not_fit_holds_back_those_behind_it(self) -> None:
         # Beside the resident's 8,096 reserved tokens, "b" needs 5,096 more of the
-        # 10,000, while "c" would fit; FCFS keeps "c" behind "b" until "a" ends.
+        # 10,000, while "c" would fit. It waits behind "b" until "a" ends.
         for mixed in self.ENGINES:
             with self.subTest(mixed=mixed):
                 r = router("lazy", replace(PROFILE, mixed_batches=mixed))
@@ -356,7 +362,7 @@ class Eager(unittest.TestCase):
 
 class State(unittest.TestCase):
     def test_tokens_and_completion_update_the_state(self) -> None:
-        r = router("fcfs")
+        r = router("eager")
         r.handle(Arrival(0.0, "t1", 100, session_id="s"))
         r.handle(FirstToken(50.0, "t1"))
         r.handle(Step(70.0, ("t1",)))
@@ -390,7 +396,7 @@ class MixedEngine(unittest.TestCase):
         # of the router. The resident leaves 99 tokens a pass, so the 250-token
         # prompt then takes three passes, each also decoding the resident, which
         # then has five tokens.
-        r = router("fcfs", self.MIXED)
+        r = router("eager", self.MIXED)
         r.handle(Arrival(0.0, "res", 100))
         r.handle(FirstToken(20.0, "res"))
         r.handle(Arrival(20.0, "long", 250))
@@ -414,7 +420,7 @@ class DecodeCount(unittest.TestCase):
         """A boundary's completions come before its step's tokens: "r" ends with
         the pass that finishes "n"'s prompt, and that pass still counts as a
         decode step."""
-        r = router("fcfs", self.MIXED)
+        r = router("eager", self.MIXED)
         r.handle(Arrival(0.0, "r", 100))
         r.handle(FirstToken(10.0, "r"))
         r.handle(Step(20.0, ("r",)))
@@ -431,7 +437,7 @@ class DecodeCount(unittest.TestCase):
         # Prefilling first, "n" gets its first token, then two decode steps run.
         # "r"'s tokens from them come with "n"'s first token, and "n"'s own a window
         # later: the engine ran two decode steps, not four.
-        r = router("fcfs")
+        r = router("eager")
         r.handle(Arrival(0.0, "r", 100))
         r.handle(FirstToken(10.0, "r"))
         r.handle(Arrival(20.0, "n", 100))
@@ -442,7 +448,7 @@ class DecodeCount(unittest.TestCase):
 
     def two_passes_into_a_long_prompt(self) -> Router:
         """A resident, and a 250-token prompt two of its three mixed passes in."""
-        r = router("fcfs", self.MIXED)
+        r = router("eager", self.MIXED)
         r.handle(Arrival(0.0, "res", 100))
         r.handle(FirstToken(20.0, "res"))
         r.handle(Arrival(20.0, "long", 250))

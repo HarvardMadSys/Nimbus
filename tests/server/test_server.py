@@ -50,6 +50,7 @@ from tests.server.fixtures import (
     SSE_HEADERS,
     SlowSSE,
     StubTokenizer,
+    declining_service,
     mock_client,
     service_for,
     sse,
@@ -92,9 +93,9 @@ def capture(seen: list[dict], events: list[dict]):
 
 
 def service_with(info: dict, seen: list[dict] | None = None) -> Service:
-    """An fcfs service whose engine reports info as its configuration, recording
+    """An eager service whose engine reports info as its configuration, recording
     in seen, when given, each request body the engine gets."""
-    service = service_for("fcfs")
+    service = service_for()
     service.local.http = mock_client(
         "http://engine",
         {
@@ -143,7 +144,7 @@ async def chat(service: Service, messages, **fields) -> list[dict]:
 
 class ChatThroughTheRouter(unittest.TestCase):
     def test_local_route_relays_in_chat_format_and_records(self) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         chunks = asyncio.run(chat(service, [{"role": "user", "content": "hi"}]))
         self.assertIsNone(chunks[-1])
         texts = [
@@ -172,7 +173,7 @@ class ChatThroughTheRouter(unittest.TestCase):
     def test_the_ttft_clock_starts_when_the_request_arrives(self) -> None:
         """The client waits through the template and the tokenizer, so a request's
         deadline counts from its receipt, not from its encoded prompt."""
-        service = service_for("fcfs")
+        service = service_for()
         service.tokenizer = SlowTokenizer()
         asyncio.run(chat(service, [{"role": "user", "content": "hi"}]))
         record = service.telemetry.records[0]
@@ -182,7 +183,7 @@ class ChatThroughTheRouter(unittest.TestCase):
         """A 470 ms prefill meets a 500 ms deadline from receipt, but not after 50
         ms of tokenizing, while the 300 ms remote route still does: the request
         is declined as it arrives."""
-        service = service_for("greedy")
+        service = service_for("certified_commit")
         service.tokenizer = SlowTokenizer()
         service.profile = replace(
             PROFILE, step=replace(PROFILE.step, prefill_batch_overhead_ms=470.0)
@@ -221,7 +222,7 @@ class ChatThroughTheRouter(unittest.TestCase):
         self.assertEqual("".join(texts), "Hello!")
 
     def test_startup_refuses_an_engine_that_breaks_the_contract(self) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.local.http = mock_client(
             "http://engine",
             {"/server_info": dict(ENGINE_INFO, stream_interval=4)},
@@ -292,7 +293,7 @@ class LlamaCppThroughTheRouter(unittest.TestCase):
         """Each local request runs in the slot the router picks, which keeps the
         prompt for the session's next turn: the router's estimate is the engine's
         count, and every token is counted from the running count it streams."""
-        service, server = llama_service("fcfs")
+        service, server = llama_service("eager")
         first = list(range(100, 140))
         asyncio.run(complete_in_turn(service, [first, first + list(range(500, 520))]))
         # The startup probe used slots 0 and 1; the turns both ran in slot 0.
@@ -314,7 +315,7 @@ class LlamaCppThroughTheRouter(unittest.TestCase):
     def test_a_flush_leaves_a_sessions_next_turn_nothing_to_reuse(self) -> None:
         """Flushing overwrites every slot's prompt, so the turn that would have
         reused its session's prompt computes it whole, as the router plans."""
-        service, server = llama_service("fcfs")
+        service, server = llama_service("eager")
         first = list(range(100, 140))
         flushed = asyncio.run(
             flush_between(service, first, first + list(range(500, 520)))
@@ -336,7 +337,7 @@ class LlamaCppThroughTheRouter(unittest.TestCase):
         from a checkpoint, a token short of it: the second turn from the first
         prompt's last one, and a branch back from the newest within the first
         prompt, which the second turn saved where it resumed."""
-        service, server = llama_service("fcfs", splits=(68, 4))
+        service, server = llama_service("eager", splits=(68, 4))
         first = list(range(100, 300))
         second = first[:-1] + list(range(500, 540))
         branch = first[:-1] + list(range(700, 720))
@@ -354,7 +355,7 @@ class LlamaCppThroughTheRouter(unittest.TestCase):
         branch back into a long session resumes from the newest one it kept, at
         235 rather than the dropped 312, and the router's estimate follows."""
         service, server = llama_service(
-            "fcfs", splits=(68, 4), max_checkpoints=6, min_step=100
+            "eager", splits=(68, 4), max_checkpoints=6, min_step=100
         )
         service.engine.CHECKPOINTS, service.engine.CHECKPOINT_MIN_STEP = 6, 100
         prompts = [list(range(100, 300))]
@@ -370,10 +371,7 @@ class LlamaCppThroughTheRouter(unittest.TestCase):
         )
         self.assertEqual(records[-1].cached_tokens_reported, 234)
 
-    def test_the_fcfs_baselines_take_llama_cpp_as_it_is(self) -> None:
-        """llama-server mixes decodes into every pass, and the FCFS baselines serve
-        whichever engine they front."""
-
+    def test_eager_and_lazy_accept_llama_cpp_mixed_batches(self) -> None:
         async def start(policy: str) -> None:
             service, _ = llama_service(policy)
             try:
@@ -381,7 +379,7 @@ class LlamaCppThroughTheRouter(unittest.TestCase):
             finally:
                 await service.stop()
 
-        for policy in ("fcfs", "lazy", "eager"):
+        for policy in ("lazy", "eager"):
             with self.subTest(policy=policy):
                 asyncio.run(start(policy))
 
@@ -424,7 +422,7 @@ class TelemetryFile(unittest.TestCase):
     def test_records_land_in_the_jsonl(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "telemetry.jsonl"
-            service = service_for("fcfs")
+            service = service_for()
             service.telemetry = Telemetry(path)
             asyncio.run(chat(service, [{"role": "user", "content": "hi"}]))
             lines = path.read_text().splitlines()
@@ -625,7 +623,7 @@ class EngineFailures(unittest.TestCase):
         ):
             for failed in (False, True):
                 with self.subTest(path=path, failed=failed):
-                    service = service_for("fcfs")
+                    service = service_for()
                     service.engine.claim = lambda request_id, ids: 3
                     events = (
                         [{"error": {"message": "no room"}}]
@@ -741,7 +739,7 @@ class RequestFields(unittest.TestCase):
         request without a limit gets the context its prompt leaves, on either
         endpoint."""
         seen: list[dict] = []
-        service = service_for("fcfs")
+        service = service_for()
         service.local.http = mock_client(
             "http://engine",
             {
@@ -758,7 +756,7 @@ class RequestFields(unittest.TestCase):
         with ignore_eos, while the router plans the allowance of a request without a
         limit, and the flag stays with the router."""
         seen: list[dict] = []
-        service = service_for("fcfs")
+        service = service_for()
         service.local.http = mock_client(
             "http://engine",
             {
@@ -929,7 +927,7 @@ class Tools(unittest.TestCase):
         the router's id and the model it named, with the usage on the last chunk
         alone, and the router counts the tokens the engine's parser held back."""
         seen: list[dict] = []
-        service = service_for("fcfs")
+        service = service_for()
         service.local.http = mock_client(
             "http://engine",
             {"/server_info": ENGINE_INFO, "/v1/chat/completions": capture(seen, CALL)},
@@ -973,7 +971,7 @@ class Tools(unittest.TestCase):
 
     def test_an_engine_that_takes_no_ids_renders_the_conversation_itself(self) -> None:
         seen: list[dict] = []
-        service = service_for("fcfs")
+        service = service_for()
         service.engine.chat_ids_field = None
         service.local.http = mock_client(
             "http://engine",
@@ -990,7 +988,7 @@ class Tools(unittest.TestCase):
         tokenizer = RecordingTokenizer()
         ask = [{"role": "user", "content": "hi"}]
         for choice in ({}, {"tool_choice": "none"}):
-            service = service_for("fcfs")
+            service = service_for()
             service.tokenizer = tokenizer
             asyncio.run(chat(service, ask, tools=[TOOL], **choice))
         self.assertEqual(tokenizer.tools, [service.engine.rendered_tools([TOOL]), None])
@@ -1011,7 +1009,7 @@ class Tools(unittest.TestCase):
                 return super().chat_ids(messages, kwargs, tools)
 
         bare = {"type": "function", "function": {"name": "now"}}
-        service = service_for("fcfs")
+        service = service_for()
         service.tokenizer = Describing()
         asyncio.run(chat(service, [{"role": "user", "content": "hi"}], tools=[bare]))
         descriptions = [
@@ -1037,7 +1035,7 @@ class Tools(unittest.TestCase):
         }
         for case, body in cases.items():
             with self.subTest(case=case):
-                service = service_for("fcfs")
+                service = service_for()
                 with self.assertLogs("nimbus", level="ERROR"):
                     status = asyncio.run(
                         status_of(service, "/v1/chat/completions", body)
@@ -1143,7 +1141,7 @@ class Context(unittest.TestCase):
             with self.subTest(
                 path=path, body={k: v for k, v in body.items() if k != "prompt"}
             ):
-                service = service_for("fcfs")
+                service = service_for()
                 if expected == 400:
                     with self.assertLogs("nimbus", level="ERROR"):
                         status = asyncio.run(status_of(service, path, body))
@@ -1158,7 +1156,7 @@ class Context(unittest.TestCase):
         the model's is refused."""
         slots = replace(PROFILE, model_context_tokens=2 * PROFILE.context_tokens)
         room = PROFILE.context_tokens - 7
-        for policy in ("fcfs", "certified_commit"):
+        for policy in ("eager", "certified_commit"):
             with self.subTest(policy=policy):
                 service = service_for(policy)
                 service.profile = slots
@@ -1173,7 +1171,7 @@ class Context(unittest.TestCase):
                     (record.route, record.decision),
                     ("remote", "declined_over_context"),
                 )
-        service = service_for("fcfs")
+        service = service_for()
         service.profile = slots
         body = {**BODY, "max_tokens": slots.model_context - 7 + 1}
         with self.assertLogs("nimbus", level="ERROR"):
@@ -1194,7 +1192,7 @@ class Template(unittest.TestCase):
     def test_the_template_renders_with_the_request_variables(self) -> None:
         """A client turns Qwen's thinking off, or sets GPT-OSS's reasoning effort,
         with template variables, which the router's render honors."""
-        service = service_for("fcfs")
+        service = service_for()
         service.tokenizer = ThinkingTokenizer()
         asyncio.run(
             chat(
@@ -1210,7 +1208,7 @@ class Template(unittest.TestCase):
         )
 
     def test_a_conversation_the_template_refuses_gets_a_400(self) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.tokenizer = RefusingTokenizer()
 
         async def run():
@@ -1228,7 +1226,7 @@ class Template(unittest.TestCase):
         self.assertIn("tags in the content field", response.json()["detail"])
 
     def test_a_body_that_is_no_json_object_gets_a_400(self) -> None:
-        service = service_for("fcfs")
+        service = service_for()
 
         async def run():
             await service.start()
@@ -1251,7 +1249,7 @@ class Template(unittest.TestCase):
 
     def test_a_chat_request_with_an_image_gets_a_400(self) -> None:
         """Only text content is served, so an image never reaches the engine."""
-        service = service_for("fcfs")
+        service = service_for()
         image = {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
         text = {"type": "text", "text": "What is this?"}
         body = {**BODY, "messages": [{"role": "user", "content": [text, image]}]}
@@ -1287,7 +1285,7 @@ class StepWindows(unittest.TestCase):
     def test_a_window_counts_every_token_a_resident_produced(self) -> None:
         """A stall can deliver a resident's tokens from several steps in one window:
         the router counts each of them."""
-        service = service_for("fcfs")
+        service = service_for()
         tokens = [
             {"choices": [{"index": 0, "text": text, "finish_reason": None}]}
             for text in "abc"
@@ -1320,7 +1318,7 @@ class StepWindows(unittest.TestCase):
             }
             for text, count in (("a", 1), ("bcd", 4))
         ]
-        service = service_for("fcfs")
+        service = service_for()
         service.local.http = mock_client(
             "http://engine",
             {"/server_info": ENGINE_INFO, "/v1/completions": Burst(events, 0.2)},
@@ -1579,7 +1577,7 @@ class Startup(unittest.TestCase):
     def test_a_model_without_tools_skips_the_tool_probe_and_serves(self) -> None:
         """The probe with a tool is for models that take tools: a template that
         cannot render it is warned about, and the server starts on the others."""
-        service = service_for("fcfs")
+        service = service_for()
         service.tokenizer = TextOnlyTokenizer()
         service.local.http = mock_client(
             "http://engine",
@@ -1607,7 +1605,7 @@ class Startup(unittest.TestCase):
         """An engine whose chat endpoint answers a conversation with tools with a
         client error still serves plain chat: the probe with a tool is warned
         about and skipped, and the server starts on the others."""
-        service = service_for("fcfs")
+        service = service_for()
         service.tokenizer = RecordingTokenizer()
         service.tokenizer.__class__ = type(
             "RealTokenizer", (RecordingTokenizer, Tokenizer), {}
@@ -1676,13 +1674,13 @@ class Startup(unittest.TestCase):
         header = "x-nimbus-remote-ttft-ms"
         for headers, status in (({header: "300"}, 200), ({header: "inf"}, 200)):
             with self.subTest(headers=headers):
-                service = service_for("fcfs")
+                service = service_for()
                 service.profile = bare
                 response = asyncio.run(
                     post(service, "/v1/chat/completions", BODY, headers)
                 )
                 self.assertEqual(response.status_code, status)
-        service = service_for("fcfs")
+        service = service_for()
         service.profile = bare
         response = asyncio.run(post(service, "/v1/chat/completions", BODY))
         self.assertEqual(response.status_code, 400)
@@ -1782,7 +1780,7 @@ class Declines(unittest.TestCase):
     HEADER = "x-nimbus-remote-ttft-ms"
 
     def test_a_request_routed_remote_is_declined_to_its_caller(self) -> None:
-        service = service_for("all_remote")
+        service = declining_service()
         response = asyncio.run(post(service, "/v1/chat/completions", BODY))
         self.assertEqual(response.status_code, 409)
         for header in (
@@ -1876,7 +1874,7 @@ class Declines(unittest.TestCase):
         margin; without the header, the profile's 300 ms provider line counts."""
         for headers, remote_ms in (({self.HEADER: "100"}, 100.0), ({}, 300.0)):
             with self.subTest(headers=headers):
-                service = service_for("fcfs")
+                service = service_for()
                 response = asyncio.run(
                     post(service, "/v1/chat/completions", BODY, headers)
                 )
@@ -1890,7 +1888,7 @@ class Declines(unittest.TestCase):
         """The response waits for the first token through a long prefill, and the
         endpoint is not cancelled when its client disconnects: the client leaving
         30 ms in still ends the request then, aborted in the engine."""
-        service = service_for("fcfs")
+        service = service_for()
         sent, aborted = [], []
 
         class Late(SlowSSE):
@@ -1964,7 +1962,7 @@ class Declines(unittest.TestCase):
     def test_a_remote_latency_that_is_no_number_is_refused(self) -> None:
         for value in ("soon", "-5", "nan"):
             with self.subTest(value=value):
-                service = service_for("fcfs")
+                service = service_for()
                 response = asyncio.run(
                     post(service, "/v1/chat/completions", BODY, {self.HEADER: value})
                 )
@@ -1978,12 +1976,12 @@ class Declines(unittest.TestCase):
         held = {"x-nimbus-elapsed-ms": "200"}
         left = []
         for headers in ({}, held):
-            service = service_for("all_remote")
+            service = declining_service()
             response = asyncio.run(post(service, "/v1/chat/completions", BODY, headers))
             self.assertEqual(response.status_code, 409)
             left.append(response.json()["nimbus"]["ttft_left_ms"])
         self.assertAlmostEqual(left[0] - left[1], 200.0, delta=50.0)
-        service = service_for("fcfs")
+        service = service_for()
         asyncio.run(post(service, "/v1/chat/completions", BODY, held))
         record = service.telemetry.records[0]
         waited = record.dispatch_ms - record.arrival_ms
@@ -1992,7 +1990,7 @@ class Declines(unittest.TestCase):
     def test_a_held_time_that_is_no_duration_is_refused(self) -> None:
         for value in ("soon", "-5", "nan", "inf"):
             with self.subTest(value=value):
-                service = service_for("fcfs")
+                service = service_for()
                 headers = {"x-nimbus-elapsed-ms": value}
                 response = asyncio.run(
                     post(service, "/v1/chat/completions", BODY, headers)
@@ -2008,7 +2006,7 @@ class Declines(unittest.TestCase):
             (None, None),
         ):
             with self.subTest(sent=sent):
-                service = service_for("fcfs")
+                service = service_for()
                 headers = {"x-nimbus-request-id": sent} if sent else {}
                 asyncio.run(post(service, "/v1/chat/completions", BODY, headers))
                 record = service.telemetry.records[0]
@@ -2026,7 +2024,7 @@ class Declines(unittest.TestCase):
             ({}, (None, None)),
         ):
             with self.subTest(headers=headers):
-                service = service_for("fcfs")
+                service = service_for()
                 asyncio.run(post(service, "/v1/chat/completions", BODY, headers))
                 record = service.telemetry.records[0]
                 self.assertEqual((record.elapsed_ms, record.remote_ttft_ms), kept)
@@ -2052,7 +2050,7 @@ class Declines(unittest.TestCase):
             ("line alone, no profile provider", no_line_profile, line),
         ):
             with self.subTest(label):
-                service = service_for("fcfs")
+                service = service_for()
                 service.profile = profile
                 asyncio.run(post(service, "/v1/chat/completions", BODY, headers))
                 record = service.telemetry.records[0]
@@ -2066,7 +2064,7 @@ class Declines(unittest.TestCase):
 
     def test_without_a_line_the_cutoff_counts_from_the_callers_number(self) -> None:
         """A caller that sends the one number alone is taken at it, as before."""
-        service = service_for("fcfs")
+        service = service_for()
         asyncio.run(post(service, "/v1/chat/completions", BODY, {self.HEADER: "120"}))
         record = service.telemetry.records[0]
         self.assertEqual(record.remote_ttft_ms, 120.0)
@@ -2078,7 +2076,7 @@ class Declines(unittest.TestCase):
     def test_a_line_makes_no_remote_route_of_none(self) -> None:
         """A latency given as inf says no remote route can take the request, and
         a line beside it changes nothing: the request has no cutoff."""
-        service = service_for("fcfs")
+        service = service_for()
         headers = {self.HEADER: "inf", self.FIXED: "300", self.PER_TOKEN: "2.5"}
         asyncio.run(post(service, "/v1/chat/completions", BODY, headers))
         record = service.telemetry.records[0]
@@ -2094,7 +2092,7 @@ class Declines(unittest.TestCase):
             {self.FIXED: "300", self.PER_TOKEN: "nan"},
         ):
             with self.subTest(headers=headers):
-                service = service_for("fcfs")
+                service = service_for()
                 response = asyncio.run(
                     post(service, "/v1/chat/completions", BODY, headers)
                 )
@@ -2167,7 +2165,7 @@ def store_prefix(engine: Sglang) -> None:
 
 class RouterState(unittest.IsolatedAsyncioTestCase):
     async def test_the_profile_and_counts_without_an_engine_to_poll(self) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         service.engine = Engine(service.local)
         service.poll_interval_s = 0.5
         service.profile = replace(PROFILE, max_running_requests=4)
@@ -2193,7 +2191,7 @@ class RouterState(unittest.IsolatedAsyncioTestCase):
                     "model": service.model,
                     "completed": 0,
                     "engine": "generic",
-                    "policy": "fcfs",
+                    "policy": "eager",
                     "max_running_requests": 4,
                     "kv_in_use": snapshot.kv_in_use,
                     "committed_waiting": 0,
@@ -2282,7 +2280,7 @@ class RouterState(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(service.driver.completed, 2)
 
     async def test_a_released_slot_is_warm_only_after_prefill(self) -> None:
-        service, _ = llama_service("fcfs", slots=1)
+        service, _ = llama_service("eager", slots=1)
         first, second = PausedStream(), PausedStream()
         async with (
             serving(service, first, second) as client,
@@ -2418,7 +2416,7 @@ class RouterState(unittest.IsolatedAsyncioTestCase):
             await until(lambda: not service.live)
 
     async def test_external_cancel_at_first_chunk_handoff_cleans_up(self) -> None:
-        service = service_for("fcfs")
+        service = service_for()
         app = create_app(service)
         async with (
             app.router.lifespan_context(app),
@@ -2466,7 +2464,7 @@ class RouterState(unittest.IsolatedAsyncioTestCase):
         for spec in ("2.3", "2.4"):
             for stop_at in ("http.response.start", "http.response.body"):
                 with self.subTest(spec=spec, stop_at=stop_at):
-                    service = service_for("fcfs")
+                    service = service_for()
                     app = create_app(service)
                     async with app.router.lifespan_context(app):
                         recv: asyncio.Queue[dict[str, object]] = asyncio.Queue()

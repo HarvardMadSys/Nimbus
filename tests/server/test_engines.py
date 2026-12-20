@@ -557,7 +557,7 @@ class CacheEvents(unittest.TestCase):
             endpoint = "inproc://nimbus-cache-state"
             publisher.bind(endpoint)
             config = {"publisher": "zmq", "endpoint": endpoint}
-            service = service_for("fcfs")
+            service = service_for()
             service.local.http = mock_client(
                 "http://engine",
                 {

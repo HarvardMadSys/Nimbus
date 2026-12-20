@@ -17,9 +17,9 @@ ready to run, the process in `server/`.
   returns intents: a `Dispatch` of requests to a route, or a `SetTimer`. It does
   no I/O, reads no clock, and draws no random numbers, so the same events always
   give the same intents.
-- `planning.py`: what the SLO-aware policies share, admission and certificates.
-- `policies.py`: `make_policy(name, profile)` builds one of six policies,
-  `all_remote`, `fcfs`, `eager`, `lazy`, `greedy`, and `certified_commit`.
+- `planning.py`: admission checks and certificates for Certified Commitment.
+- `policies.py`: `make_policy(name, profile)` builds one of three policies,
+  `certified_commit` (the server default), `eager`, or `lazy`.
 - `delivery.py`: `Delivery`, the Router with its timers and boundaries, on its
   caller's clock, and the `Summary` it settles each request with (Section 2).
 - `driver.py`: `Nimbus`, the delivery layer on an asyncio event loop
@@ -197,7 +197,7 @@ ends, and settles each request (Section 2).
 - `Arrival`, `FirstToken`, `Step`, `Completion`, `Timer`, `Cancel`,
   `CacheLost`: the Router's events.
 - `Dispatch`, `Mark`, `SetTimer`: a policy's actions and the Router's intents.
-- `make_policy`, `POLICIES`: the six policies, by name.
+- `make_policy`, `POLICIES`: the built-in policies, by name.
 - `slo_outcome`: whether a response kept its TTFT and TPOT.
 - `ModeledEngine`: an engine modeled on a profile's step model, on a scripted
   clock.
