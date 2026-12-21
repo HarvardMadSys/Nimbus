@@ -13,6 +13,7 @@ import struct
 import sys
 import time
 from collections import Counter, deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
@@ -207,7 +208,7 @@ class LeaseEntry:
     caller_id: str | None
     elapsed_ms: float | None
     remote_ttft_ms: float | None
-    ids: list[int] = field(default_factory=list)
+    ids: Sequence[int] = ()
     prompt_tokens: int = 0
     acquired: asyncio.Task[dict[str, Any]] | None = None
     status: str = "waiting"
@@ -536,6 +537,7 @@ class _Connection:
                 remote_ttft_ms=remote,
                 now_ms=now_ms,
             )
+            del request, ids
             if await entry.routed == "remote":
                 decline = service._decline(request_id, entry)
                 # A very large elapsed_ms can put the deadline outside uint64.

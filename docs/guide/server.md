@@ -29,9 +29,17 @@ start the admission server for your engine.
 | `--listen` | `127.0.0.1:8000` | Bind `host:port`, bracketed IPv6 such as `[::1]:8000`, or a Unix socket such as `unix:///run/nimbus/router.sock` |
 | `--lease-socket` | none | Separate Unix socket path for SGLang leases, e.g. `/run/nimbus/leases.sock` |
 | `--lease-idle-timeout` | `300` | Seconds without a report before a lease expires (`0` disables expiry) |
+| `--tokenizer-cache-mib` | `128` | MiB per server for rendered prompt prefixes, token IDs and prefix hashes. Set to `0` to disable reuse. |
 | `--telemetry` | none | Append-only JSONL telemetry file |
 | `--poll-interval` | `0.5` | Load-snapshot consistency check interval in seconds (`0` disables) |
 | `--quiet-requests` | off | Suppress per-request dispatch logs |
+
+For compatible byte-level BPE tokenizers such as Qwen3.6, Nimbus reuses
+identical text through a complete `<|im_end|>` marker across requests,
+including across sessions. It renders the template on every turn, so a
+change to earlier messages or tools also changes what can be reused.
+Other tokenizers and prompts without a safe boundary get a full encode.
+The cache budget excludes requests in progress and the engine's KV cache.
 
 For a Unix socket, Nimbus refuses to start if anything already occupies the
 path. On shutdown it removes only its own socket; clear a socket left by a

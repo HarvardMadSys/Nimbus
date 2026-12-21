@@ -485,6 +485,7 @@ server = [
     { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "orjson" },
     { name = "pyzmq" },
+    { name = "tokenizers" },
     { name = "transformers" },
     { name = "uvicorn" },
 ]
@@ -507,6 +508,7 @@ dev = [
     { name = "orjson" },
     { name = "pyzmq" },
     { name = "ruff" },
+    { name = "tokenizers" },
     { name = "transformers" },
     { name = "uvicorn" },
 ]
@@ -531,6 +533,7 @@ requires-dist = [
     { name = "orjson", marker = "extra == 'server'", specifier = ">=3.10" },
     { name = "pyzmq", marker = "extra == 'server'", specifier = ">=26" },
     { name = "pyzmq", marker = "extra == 'sglang'", specifier = ">=26" },
+    { name = "tokenizers", marker = "extra == 'server'", specifier = ">=0.20" },
     { name = "transformers", marker = "extra == 'server'", specifier = ">=4.45" },
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.30" },
 ]
@@ -547,6 +550,7 @@ dev = [
     { name = "orjson", specifier = ">=3.10" },
     { name = "pyzmq", specifier = ">=26" },
     { name = "ruff", specifier = ">=0.16.4" },
+    { name = "tokenizers", specifier = ">=0.20" },
     { name = "transformers", specifier = ">=4.45" },
     { name = "uvicorn", specifier = ">=0.30" },
 ]

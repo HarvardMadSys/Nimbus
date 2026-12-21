@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, overload
 
 import numpy as np
 
@@ -111,9 +111,52 @@ def extend_hash(value: int, tokens: Iterable[int]) -> int:
     return value
 
 
-def prefix_hashes(ids: Sequence[int]) -> np.ndarray:
+@dataclass(frozen=True, slots=True, eq=False)
+class PromptIds(Sequence[int]):
+    """An encoded prompt and its prefix hashes, shared by the tokenizer and
+    the mirror. A claim can keep the hashes without keeping the tokens."""
+
+    tokens: np.ndarray
+    hashes: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        self.tokens.flags.writeable = False
+        if self.hashes is not None:
+            self.hashes.flags.writeable = False
+
+    def __len__(self) -> int:
+        return len(self.tokens)
+
+    @overload
+    def __getitem__(self, index: int) -> int: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[int]: ...
+
+    def __getitem__(self, index: int | slice) -> int | list[int]:
+        return self.tokens[index].tolist()
+
+    def __iter__(self) -> Iterator[int]:
+        return map(int, self.tokens)
+
+    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+        return (
+            np.array(self.tokens, dtype=dtype, copy=True)
+            if copy
+            else np.asarray(self.tokens, dtype=dtype)
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, (PromptIds, list, tuple)):
+            return np.array_equal(self.tokens, other)
+        return NotImplemented
+
+
+def prefix_hashes(ids: Sequence[int], seed: int = HASH_SEED) -> np.ndarray:
     """The hash of each of a prompt's prefixes, of one token, two, and so on: entry
-    k is extend_hash(HASH_SEED, ids[: k + 1])."""
+    k is extend_hash(seed, ids[: k + 1])."""
+    if isinstance(ids, PromptIds) and ids.hashes is not None and seed == HASH_SEED:
+        return ids.hashes
     tokens = np.asarray(ids, dtype=np.uint64) + np.uint64(1)
     if not len(tokens):
         return tokens
@@ -126,7 +169,7 @@ def prefix_hashes(ids: Sequence[int]) -> np.ndarray:
     inverses[0] = 1
     np.cumprod(inverses, out=inverses)
     sums = np.cumsum(tokens * inverses, dtype=np.uint64)
-    return np.uint64(HASH_SEED) * powers[1:] + powers[:-1] * sums
+    return np.uint64(seed) * powers[1:] + powers[:-1] * sums
 
 
 class ShardedDict:

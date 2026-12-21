@@ -391,6 +391,9 @@ class Upstream:
         async with self.http.stream(
             "POST", path, json=request_body, headers=dict(headers)
         ) as response:
+            # The client has serialized this private copy. Its context can
+            # hold the json argument until the last event.
+            request_body.clear()
             if response.status_code >= 400:
                 text = (await response.aread()).decode(errors="replace")
                 raise UpstreamError(
@@ -415,8 +418,10 @@ class Upstream:
         sent: Callable[[float], None] | None,
     ) -> AsyncIterator[Chunk]:
         payload = orjson.dumps(request_body)
+        del request_body  # Release the prompt ids before waiting for the stream.
         request = self._request(path, payload, headers, "text/event-stream")
         connection, response = await self._send(request, payload, sent)
+        del payload
         # Whether the response ended, so the connection can carry another.
         ended = False
         try:

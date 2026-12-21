@@ -3,6 +3,13 @@
 The llm-nimbus distribution: the library in `llm_nimbus/`, and in its server
 extra the router as a process, `llm_nimbus/server/`.
 
+## Unreleased
+
+- The server computes SGLang prefix hashes alongside tokenization and
+  reuses complete message prefixes with compatible tokenizers such as
+  Qwen3.6. Set `--tokenizer-cache-mib` to change the 128 MiB budget or
+  to `0` to disable reuse.
+
 ## 0.3.0, 2026-12-20
 
 - Renamed `fcfs_spillover` to `eager` and `fcfs_cutoff` to `lazy`. Update Python

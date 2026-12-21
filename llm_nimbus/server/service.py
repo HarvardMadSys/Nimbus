@@ -18,7 +18,7 @@ import socket
 import sys
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from jinja2 import TemplateError
 
 from llm_nimbus.driver import Nimbus
+from llm_nimbus.engines.sglang import PromptIds
 from llm_nimbus.profile import Profile
 from llm_nimbus.router import Route
 from llm_nimbus.server.engines import Engine, Sglang
@@ -224,7 +225,7 @@ class Live:
 
     kind: str  # "chat" or "completions"
     body: dict[str, Any]
-    ids: list[int]
+    ids: Sequence[int]
     queue: asyncio.Queue
     task: asyncio.Task | None = None
     # When the request was written to the engine.
@@ -246,6 +247,12 @@ class Live:
 
     def mark_sent(self, now_ms: float) -> None:
         self.sent_ms = now_ms
+
+    def json_ids(self) -> list[int]:
+        """Expand compact ids only for an endpoint that takes them."""
+        if isinstance(self.ids, PromptIds):
+            return self.ids.tokens.tolist()
+        return self.ids if isinstance(self.ids, list) else list(self.ids)
 
 
 @dataclass(frozen=True, slots=True)
@@ -506,7 +513,7 @@ class Service:
         messages: list[dict[str, Any]],
         kwargs: Mapping[str, Any] | None,
         tools: list[Any] | None,
-    ) -> list[int]:
+    ) -> Sequence[int]:
         """A chat prompt's ids, with its tools as the engine's chat endpoint hands
         them to the template. A template that fails on them so renders them with
         an empty description where they have none: GPT-OSS's writes every tool's,
@@ -648,7 +655,7 @@ class Service:
 
     async def prepare_lease(
         self, request: Acquire
-    ) -> tuple[int, list[int], float | None]:
+    ) -> tuple[int, Sequence[int], float | None]:
         """The prompt length, the ids the engine can claim and the caller's
         latency. A caller that counts an image gives only the ids before it."""
         forms = (request.ids, request.prompt_tokens, request.prompt, request.messages)
@@ -663,6 +670,7 @@ class Service:
         body = msgspec.structs.asdict(request)
         if problem := sim_problem(body):
             raise ValueError(problem)
+        ids: Sequence[int]
         if request.ids is not None or request.prompt_tokens is not None:
             ids = request.ids if request.ids is not None else request.prefix_ids or []
             if any(t < 0 or t >= 2**64 for t in ids):
@@ -702,7 +710,7 @@ class Service:
         )
         return prompt, ids, remote
 
-    async def tokenize_chat(self, body: Mapping[str, Any]) -> list[int]:
+    async def tokenize_chat(self, body: Mapping[str, Any]) -> Sequence[int]:
         """Render and count the conversation off the event loop."""
         kwargs = template_kwargs(body)
         try:
@@ -718,7 +726,7 @@ class Service:
         self,
         kind: str,
         body: dict[str, Any],
-        ids: list[int],
+        ids: Sequence[int],
         session_id: str | None,
         received_ms: float | None = None,
         remote_ttft_ms: float | None = None,
@@ -765,6 +773,8 @@ class Service:
             remote_ttft_ms=remote_ttft_ms,
             now_ms=now_ms,
         )
+        # Leave the ids with Live so dispatch can release them while we wait.
+        del ids
         try:
             while True:
                 item = await live.queue.get()
@@ -915,6 +925,7 @@ class Service:
             self._keeps_claim,
             prompt_tokens=entry.prompt_tokens,
         )
+        entry.ids = ()
         self._lose_caches()
         return fields
 
@@ -933,12 +944,15 @@ class Service:
             fields = await self.engine.acquire(request_id, live.ids, self._keeps_claim)
             self._lose_caches()
             path, body = self._local_request(live, fields)
-            async for chunk in self.local.stream(
+            live.ids = ()
+            stream = self.local.stream(
                 path,
                 body,
                 self._session_headers(request_id),
                 sent=live.mark_sent,
-            ):
+            )
+            del body
+            async for chunk in stream:
                 self._relay(request_id, live, chunk)
                 produced = tokens_in(chunk, len(live.token_ms))
                 if produced:
@@ -989,14 +1003,14 @@ class Service:
             **fields,
         }
         if live.kind != "chat":
-            return "/v1/completions", {**body, "prompt": live.ids}
+            return "/v1/completions", {**body, "prompt": live.json_ids()}
         chat = {key: live.body[key] for key in CHAT_FORWARDED if key in live.body}
         if self.formats and "response_format" in live.body:
             # A format the router let through, for the engine to hold the reply
             # to (unsupported_format).
             chat["response_format"] = live.body["response_format"]
         if self.engine.chat_ids_field is not None:
-            chat[self.engine.chat_ids_field] = live.ids
+            chat[self.engine.chat_ids_field] = live.json_ids()
         return "/v1/chat/completions", {**body, **chat}
 
     def _relay(self, request_id: str, live: Live, chunk: Chunk) -> None:
@@ -1277,14 +1291,15 @@ def create_app(service: Service) -> FastAPI:
             }
         return _StreamResponse(stream, first, headers)
 
-    async def stream_response(
+    def stream_response(
         request: Request,
         kind: str,
         body: dict[str, Any],
-        ids: list[int],
+        ids: Sequence[int],
         session_id: str | None,
         received_ms: float,
-    ) -> Response:
+    ) -> Awaitable[Response]:
+        """Hand the ids to submit before the handler waits for the first token."""
         refused(
             over_context(len(ids), output_limit(body), service.profile.model_context)
         )
@@ -1301,7 +1316,7 @@ def create_app(service: Service) -> FastAPI:
             elapsed_of(request),
             admission=box,
         )
-        return await watched(request, respond(stream, box))
+        return watched(request, respond(stream, box))
 
     @app.post("/v1/chat/completions")
     async def chat_completions(
@@ -1321,9 +1336,11 @@ def create_app(service: Service) -> FastAPI:
             ids = await service.tokenize_chat(body)
         except (TypeError, ValueError) as error:
             raise HTTPException(400, str(error)) from error
-        return await stream_response(
+        response = stream_response(
             request, "chat", body, ids, x_session_id, received_ms
         )
+        del ids
+        return await response
 
     @app.post("/v1/completions")
     async def completions(
@@ -1334,13 +1351,14 @@ def create_app(service: Service) -> FastAPI:
         if not body.get("stream", False):
             raise HTTPException(400, "this router serves streaming requests only")
         refused(unsupported_format(body))
-        prompt = body.get("prompt")
+        prompt = body.pop("prompt", None)
+        ids: Sequence[int]
         if (
             isinstance(prompt, list)
             and all(isinstance(t, int) for t in prompt)
             and prompt
         ):
-            ids = list(prompt)
+            ids = prompt
         elif isinstance(prompt, str) and service.tokenizer is not None:
             ids = await asyncio.get_running_loop().run_in_executor(
                 None, service.tokenizer.text_ids, prompt
@@ -1349,9 +1367,11 @@ def create_app(service: Service) -> FastAPI:
             raise HTTPException(
                 400, "prompt must be a nonempty list of token ids or a string"
             )
-        return await stream_response(
+        response = stream_response(
             request, "completions", body, ids, x_session_id, received_ms
         )
+        del prompt, ids
+        return await response
 
     @app.get("/health")
     async def health() -> JSONResponse:
