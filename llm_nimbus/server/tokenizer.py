@@ -175,17 +175,20 @@ class PromptCache:
             neighbors = [
                 (key, self.entries[key]) for key in self.keys[max(0, i - 1) : i + 1]
             ]
-        best, prefix, count = 0, None, 0
-        for key, (ids, ends, _) in neighbors:
+        best, match = 0, None
+        for key, entry in neighbors:
             cut = shared_end(text, key)
             if cut > best:
-                best, prefix, matched = cut, ids, key
-                count = int(ends[-1 - key.count(END_BYTES, cut)]) + 1
-        if prefix is not None:
-            with self.lock:
-                if matched in self.entries:
-                    self.entries.move_to_end(matched)
-        return best, prefix, count
+                best, match = cut, (key, entry)
+        if match is None:
+            return 0, None, 0
+        key, (ids, ends, _) = match
+        with self.lock:
+            if key in self.entries:
+                self.entries.move_to_end(key)
+        # Count back from the end, so an append scans no history.
+        count = int(ends[-1 - key.count(END_BYTES, best)]) + 1
+        return best, ids, count
 
     def remember(self, text: bytes, ids: PromptIds) -> None:
         size = (
@@ -200,9 +203,16 @@ class PromptCache:
         if size > self.budget:
             return
         with self.lock:
-            if text in self.entries:
-                self.entries.move_to_end(text)
+            # A longer key covers every boundary of a shorter one. Keep
+            # only the longer key, whichever worker finishes first. In this
+            # order only an immediate neighbor can cover or be covered.
+            i = bisect_left(self.keys, text)
+            if i < len(self.keys) and self.keys[i].startswith(text):
+                self.entries.move_to_end(self.keys[i])
                 return
+            if i and text.startswith(self.keys[i - 1]):
+                _, _, cost = self.entries.pop(self.keys.pop(i - 1))
+                self.used -= cost
             # Bound sorted list shifts even with many tiny prompts.
             while self.used + size > self.budget or len(self.keys) >= 4096:
                 key, (_, _, cost) = self.entries.popitem(last=False)

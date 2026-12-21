@@ -248,12 +248,6 @@ class Live:
     def mark_sent(self, now_ms: float) -> None:
         self.sent_ms = now_ms
 
-    def json_ids(self) -> list[int]:
-        """Expand compact ids only for an endpoint that takes them."""
-        if isinstance(self.ids, PromptIds):
-            return self.ids.tokens.tolist()
-        return self.ids if isinstance(self.ids, list) else list(self.ids)
-
 
 @dataclass(frozen=True, slots=True)
 class Declined:
@@ -943,15 +937,12 @@ class Service:
             # prompt from now on.
             fields = await self.engine.acquire(request_id, live.ids, self._keeps_claim)
             self._lose_caches()
-            path, body = self._local_request(live, fields)
-            live.ids = ()
             stream = self.local.stream(
-                path,
-                body,
-                self._session_headers(request_id),
+                *self._local_request(live, fields),
+                headers=self._session_headers(request_id),
                 sent=live.mark_sent,
             )
-            del body
+            live.ids = ()
             async for chunk in stream:
                 self._relay(request_id, live, chunk)
                 produced = tokens_in(chunk, len(live.token_ms))
@@ -1002,15 +993,20 @@ class Service:
             },
             **fields,
         }
+        ids = live.ids
+        if isinstance(ids, PromptIds):
+            ids = ids.tokens
+        elif not isinstance(ids, list):
+            ids = list(ids)
         if live.kind != "chat":
-            return "/v1/completions", {**body, "prompt": live.json_ids()}
+            return "/v1/completions", {**body, "prompt": ids}
         chat = {key: live.body[key] for key in CHAT_FORWARDED if key in live.body}
         if self.formats and "response_format" in live.body:
             # A format the router let through, for the engine to hold the reply
             # to (unsupported_format).
             chat["response_format"] = live.body["response_format"]
         if self.engine.chat_ids_field is not None:
-            chat[self.engine.chat_ids_field] = live.json_ids()
+            chat[self.engine.chat_ids_field] = ids
         return "/v1/chat/completions", {**body, **chat}
 
     def _relay(self, request_id: str, live: Live, chunk: Chunk) -> None:
@@ -1291,15 +1287,43 @@ def create_app(service: Service) -> FastAPI:
             }
         return _StreamResponse(stream, first, headers)
 
-    def stream_response(
-        request: Request,
-        kind: str,
-        body: dict[str, Any],
-        ids: Sequence[int],
-        session_id: str | None,
-        received_ms: float,
-    ) -> Awaitable[Response]:
-        """Hand the ids to submit before the handler waits for the first token."""
+    async def chat_ids(body: dict[str, Any]) -> Sequence[int]:
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise HTTPException(400, "messages must be a nonempty list")
+        if service.tokenizer is None:
+            raise HTTPException(500, "no tokenizer loaded")
+        refused(unsupported(body, service.formats))
+        try:
+            return await service.tokenize_chat(body)
+        except (TypeError, ValueError) as error:
+            raise HTTPException(400, str(error)) from error
+
+    async def completion_ids(body: dict[str, Any]) -> Sequence[int]:
+        refused(unsupported_format(body))
+        prompt = body.pop("prompt", None)
+        if (
+            isinstance(prompt, list)
+            and all(isinstance(t, int) for t in prompt)
+            and prompt
+        ):
+            return prompt
+        if isinstance(prompt, str) and service.tokenizer is not None:
+            return await asyncio.get_running_loop().run_in_executor(
+                None, service.tokenizer.text_ids, prompt
+            )
+        raise HTTPException(
+            400, "prompt must be a nonempty list of token ids or a string"
+        )
+
+    async def stream_response(
+        request: Request, kind: str, session_id: str | None
+    ) -> Response:
+        received_ms = received_of(request)
+        body = await body_of(request)
+        if not body.get("stream", False):
+            raise HTTPException(400, "this router serves streaming requests only")
+        ids = await chat_ids(body) if kind == "chat" else await completion_ids(body)
         refused(
             over_context(len(ids), output_limit(body), service.profile.model_context)
         )
@@ -1316,62 +1340,20 @@ def create_app(service: Service) -> FastAPI:
             elapsed_of(request),
             admission=box,
         )
-        return watched(request, respond(stream, box))
+        del ids  # Dispatch can release the prompt while we wait for the first token.
+        return await watched(request, respond(stream, box))
 
     @app.post("/v1/chat/completions")
     async def chat_completions(
         request: Request, x_session_id: str | None = Header(default=None)
     ) -> Response:
-        received_ms = received_of(request)
-        body = await body_of(request)
-        if not body.get("stream", False):
-            raise HTTPException(400, "this router serves streaming requests only")
-        messages = body.get("messages")
-        if not isinstance(messages, list) or not messages:
-            raise HTTPException(400, "messages must be a nonempty list")
-        if service.tokenizer is None:
-            raise HTTPException(500, "no tokenizer loaded")
-        refused(unsupported(body, service.formats))
-        try:
-            ids = await service.tokenize_chat(body)
-        except (TypeError, ValueError) as error:
-            raise HTTPException(400, str(error)) from error
-        response = stream_response(
-            request, "chat", body, ids, x_session_id, received_ms
-        )
-        del ids
-        return await response
+        return await stream_response(request, "chat", x_session_id)
 
     @app.post("/v1/completions")
     async def completions(
         request: Request, x_session_id: str | None = Header(default=None)
     ) -> Response:
-        received_ms = received_of(request)
-        body = await body_of(request)
-        if not body.get("stream", False):
-            raise HTTPException(400, "this router serves streaming requests only")
-        refused(unsupported_format(body))
-        prompt = body.pop("prompt", None)
-        ids: Sequence[int]
-        if (
-            isinstance(prompt, list)
-            and all(isinstance(t, int) for t in prompt)
-            and prompt
-        ):
-            ids = prompt
-        elif isinstance(prompt, str) and service.tokenizer is not None:
-            ids = await asyncio.get_running_loop().run_in_executor(
-                None, service.tokenizer.text_ids, prompt
-            )
-        else:
-            raise HTTPException(
-                400, "prompt must be a nonempty list of token ids or a string"
-            )
-        response = stream_response(
-            request, "completions", body, ids, x_session_id, received_ms
-        )
-        del prompt, ids
-        return await response
+        return await stream_response(request, "completions", x_session_id)
 
     @app.get("/health")
     async def health() -> JSONResponse:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from unittest import mock
 
 import numpy as np
@@ -151,6 +152,7 @@ class Incremental(unittest.TestCase):
         for i in range(50):
             text += f"工具 {i} 👩‍💻 é  \r\n" + ("ab" * 10) + END
             ids = self.check(tok, text + "\nassistant")
+            self.assertEqual(tok.cache.keys, [text.encode()])
         self.assertEqual(ids.tokens.itemsize, 4)
         self.assertEqual(ids.hashes.itemsize, 8)
         self.assertFalse(ids.tokens.flags.writeable)
@@ -192,6 +194,32 @@ class Incremental(unittest.TestCase):
         self.assertEqual(ids, expected)
         np.testing.assert_array_equal(prefix_hashes(ids), prefix_hashes(expected))
 
+    def test_a_late_prefix_and_two_branches(self):
+        tok = tokenizer()
+        prefix = "user" + END
+        left, right = prefix + "one" + END, prefix + "two" + END
+        self.check(tok, left)
+        self.check(tok, prefix)  # A shorter request finishes after a longer one.
+        self.assertEqual(tok.cache.keys, [left.encode()])
+        self.check(tok, right)
+        self.assertEqual(tok.cache.keys, [left.encode(), right.encode()])
+        for text in (left, right):
+            key = text.encode()
+            self.assertEqual(tok.cache.match(key)[0], len(key))
+
+    def test_an_append_frees_its_prefix_before_evicting_other_chats(self):
+        tok = tokenizer()
+        cache = tok.cache
+        other = "x" + END + "y" + END
+        prefix = "z" + END
+        longer = prefix + "w" + END
+        self.check(tok, other)
+        cache.budget = cache.used * 2  # Just enough for both two-message chats.
+        self.check(tok, prefix)
+        self.check(tok, longer)
+        self.assertEqual(cache.keys, [other.encode(), longer.encode()])
+        self.assertEqual(cache.used, cache.budget)
+
     def test_eviction_and_oversized_entries(self):
         tok = tokenizer()
         cache = tok.cache
@@ -201,20 +229,24 @@ class Incremental(unittest.TestCase):
         cache.budget = cache.used * 2
         for i in (1, 0, 2):
             self.check(tok, keys[i])
-        self.check(tok, "too large" * 1000 + END)
+        self.check(tok, keys[0] + "too large" * 1000 + END)
         self.assertEqual(cache.keys, [keys[0].encode(), keys[2].encode()])
         self.assertLessEqual(cache.used, cache.budget)
 
     def test_concurrent_branches_and_eviction(self):
         tok = tokenizer(16 * 1024)
         prompts = [
-            "shared" + END + str(i % 5) + END + "上海😀" * (i % 20) + END
+            "shared" + END + str(i % 5) + END + ("上海😀" + END) * (i % 20)
             for i in range(160)
         ]
         with ThreadPoolExecutor(max_workers=8) as threads:
             list(threads.map(lambda text: self.check(tok, text), prompts))
-        self.assertLessEqual(tok.cache.used, tok.cache.budget)
-        self.assertEqual(tok.cache.keys, sorted(tok.cache.entries))
+        cache = tok.cache
+        self.assertLessEqual(cache.used, cache.budget)
+        self.assertEqual(cache.used, sum(cost for _, _, cost in cache.entries.values()))
+        self.assertEqual(cache.keys, sorted(cache.entries))
+        for left, right in pairwise(cache.keys):
+            self.assertFalse(right.startswith(left))
 
 
 if __name__ == "__main__":

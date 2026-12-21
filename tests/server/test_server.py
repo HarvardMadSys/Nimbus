@@ -2181,7 +2181,7 @@ class RouterState(unittest.IsolatedAsyncioTestCase):
         arrays = []
 
         def tokenize(*args):
-            tokens = np.arange(7, dtype=np.int32)
+            tokens = np.arange(7, dtype=np.uint32)
             ids = PromptIds(tokens, prefix_hashes(tokens))
             arrays.extend((weakref.ref(ids.tokens), weakref.ref(ids.hashes)))
             return ids
