@@ -144,7 +144,7 @@ class Imports(unittest.TestCase):
                             names = {alias.name for alias in node.names}
                         else:
                             continue
-                        for extra in (*EXTRAS, SERVER):
+                        for extra in (*EXTRAS, SERVER, "manager"):
                             self.assertNotIn(f"llm_nimbus.{extra}", names)
                             self.assertFalse(
                                 any(n.startswith(f"llm_nimbus.{extra}.") for n in names)
