@@ -1657,7 +1657,10 @@ class Startup(unittest.TestCase):
             ):
                 main(["--profile", str(path), "--engine-url", "http://e"])
                 tokenizer.assert_called_once_with(
-                    "org/model", cache_bytes=128 * 1024**2, precompute_hashes=True
+                    "org/model",
+                    qwen4_package=None,
+                    cache_bytes=128 * 1024**2,
+                    precompute_hashes=True,
                 )
                 self.assertEqual(service.call_args.kwargs["model"], "org/model")
                 self.assertEqual(service.call_args.kwargs["poll_interval_s"], 0.5)

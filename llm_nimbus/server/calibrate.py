@@ -26,6 +26,7 @@ from typing import Any
 from llm_nimbus.calibrate import WORKLOAD_SWEEPS, CalibrationError, calibrate
 from llm_nimbus.profile import Profile
 from llm_nimbus.server.engines import ENGINES
+from llm_nimbus.server.tokenizer import load_tokenizer
 from llm_nimbus.server.upstream import Upstream
 
 log = logging.getLogger("nimbus.calibrate")
@@ -86,6 +87,11 @@ def main(argv: list[str] | None = None) -> None:
         "--model", required=True, help="model name for the engine and its tokenizer"
     )
     parser.add_argument(
+        "--qwen4-tokenizer-package",
+        metavar="PACKAGE",
+        help="import the native Qwen4 tokenizer and encoder from this trusted local Python package",
+    )
+    parser.add_argument(
         "--profile",
         type=Path,
         required=True,
@@ -100,10 +106,9 @@ def main(argv: list[str] | None = None) -> None:
         "calibration writes, which SGLang's one_batch benchmark also writes",
     )
     args = parser.parse_args(argv)
-    from transformers import AutoTokenizer
 
     seed = Profile.read(args.profile) if args.profile.exists() else None
-    vocab_size = len(AutoTokenizer.from_pretrained(args.model))
+    vocab_size = len(load_tokenizer(args.model, args.qwen4_tokenizer_package)[0])
     try:
         asyncio.run(
             calibrate(

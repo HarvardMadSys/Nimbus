@@ -7,6 +7,8 @@ import copy
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from itertools import pairwise
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -15,6 +17,7 @@ from tokenizers import (
     models,
     normalizers,
     pre_tokenizers,
+    processors,
 )
 from tokenizers import (
     Tokenizer as Backend,
@@ -84,7 +87,15 @@ class Tools(unittest.TestCase):
 
 
 def tokenizer(
-    budget=128 * 1024**2, *, extra=None, pre=None, precompute_hashes=True, **flags
+    budget=128 * 1024**2,
+    *,
+    markers=(END,),
+    template=None,
+    extra=None,
+    pre=None,
+    post=None,
+    precompute_hashes=True,
+    **flags,
 ):
     """A real byte-level BPE with split UTF-8 characters and an NFC normalizer.
     The tiny vocabulary and the template stay offline."""
@@ -96,12 +107,16 @@ def tokenizer(
     backend.normalizer = normalizers.NFC()
     backend.pre_tokenizer = pre or pre_tokenizers.ByteLevel(add_prefix_space=False)
     backend.add_special_tokens(
-        [AddedToken(END, special=True, **{"normalized": False, **flags})]
+        [
+            AddedToken(text, special=True, **{"normalized": False, **flags})
+            for text in markers
+        ]
     )
     if extra:
         backend.add_tokens([AddedToken(extra, normalized=False)])
     fast = PreTrainedTokenizerFast(tokenizer_object=backend)
-    fast.backend_tokenizer.post_processor = None
+    fast.chat_template = template
+    fast.backend_tokenizer.post_processor = post
     with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=fast):
         return Tokenizer(
             "offline", cache_bytes=budget, precompute_hashes=precompute_hashes
@@ -136,6 +151,24 @@ class Incremental(unittest.TestCase):
             self.assertEqual(ids, expected)
             np.testing.assert_array_equal(ids.hashes, prefix_hashes(expected))
 
+    def test_assistant_boundary_even_with_a_reserved_end_token(self):
+        assistant = "<|assistant|>"
+        template = {
+            "default": "{{ messages[0].content }}<|{{ 'assistant' }}|><think>",
+            "unused": END,
+        }
+        for markers in [(assistant,), (END, assistant)]:
+            with self.subTest(markers=markers):
+                tok = tokenizer(markers=markers, template=template)
+                prefix = "问题 👀" + assistant
+                tok.chat_ids([{"role": "user", "content": "问题 👀"}])
+                self.assertEqual(tok.cache.keys, [prefix.encode()])
+                full = tok.tokenizer
+                tok.tokenizer = mock.Mock(wraps=full)
+                suffix = "answer<|user|>next" + assistant
+                self.check(tok, prefix + suffix)
+                self.assertEqual(tok.tokenizer.call_args_list[0].args, (suffix,))
+
     def test_nfc_can_change_a_token_far_before_the_append(self):
         tok = tokenizer()
         prefix = "first" + END
@@ -167,6 +200,8 @@ class Incremental(unittest.TestCase):
     def test_unsafe_delimiters_and_position_sensitive_splits_disable_reuse(self):
         for options in (
             {"budget": 0},
+            {"markers": ("<|assistant|>",), "extra": "<|assistant|>_more"},
+            {"post": processors.TemplateProcessing(single="$A $A")},
             {"extra": END + "_more"},
             {"extra": "a" + END + "b"},
             {"extra": "x<|im_"},
@@ -247,6 +282,108 @@ class Incremental(unittest.TestCase):
         self.assertEqual(cache.keys, sorted(cache.entries))
         for left, right in pairwise(cache.keys):
             self.assertFalse(right.startswith(left))
+
+
+class NativeSegments(unittest.TestCase):
+    """A tiny segment tokenizer merges 'ab' and recognizes END only as control
+    text. Neither property survives flattening segments into one string."""
+
+    @staticmethod
+    def encode(text, *, allow_special):
+        if text == END and allow_special:
+            return [1]
+        if text == "ab":
+            return [2]
+        return list(text.encode())
+
+    def tokenizer(self, **options):
+        native = mock.Mock()
+        native.tokenize_segment.side_effect = self.encode
+        encoder = mock.Mock()
+        encoder.to_tokens.side_effect = lambda segments: [
+            token
+            for s in segments
+            for token in self.encode(s.text, allow_special=s.allow_special)
+        ]
+        with mock.patch(
+            "llm_nimbus.server.tokenizer.load_tokenizer", return_value=(native, encoder)
+        ):
+            return Tokenizer("served-name", **options)
+
+    def check(self, tok, *parts):
+        segments = [SimpleNamespace(text=s, allow_special=mode) for s, mode in parts]
+        tok.encoder.encode.return_value = segments
+        ids = tok.chat_ids(HISTORY, {"preserve_thinking": False}, [TOOL])
+        expected = tok.encoder.to_tokens(segments)
+        self.assertEqual(ids, expected)
+        if tok.precompute_hashes:
+            np.testing.assert_array_equal(ids.hashes, prefix_hashes(expected))
+        else:
+            self.assertIsNone(ids.hashes)
+        return ids
+
+    def test_reuse_only_through_identical_segments_and_modes(self):
+        tok = self.tokenizer()
+        first = ("问题 👩‍💻\x00", False)
+        self.check(tok, first, (END, True), ("ab", False))
+        tok.encoder.encode.assert_called_once_with(
+            HISTORY, tools=[TOOL], add_generation_prompt=True, preserve_thinking=False
+        )
+        encode = tok.tokenizer.tokenize_segment
+        encode.reset_mock()
+        self.check(tok, first, (END, True), ("a", False), ("b", False))
+        self.assertEqual(
+            encode.call_args_list,
+            [mock.call("a", allow_special=False), mock.call("b", allow_special=False)],
+        )
+        encode.reset_mock()
+        self.check(tok, first, (END, False), ("ab", False))
+        self.assertEqual(encode.call_args_list[0], mock.call(END, allow_special=False))
+        encode.reset_mock()
+        self.check(tok, first, (END, True))
+        encode.assert_not_called()
+        self.assertLessEqual(tok.cache.used, tok.cache.budget)
+
+    def test_native_encoding_without_reuse_or_hashes(self):
+        for options in (
+            {"cache_bytes": 0},
+            {"cache_bytes": 1},
+            {"precompute_hashes": False},
+        ):
+            tok = self.tokenizer(**options)
+            for _ in range(2):
+                self.check(tok, (END, False), (END, True))
+            if tok.precompute_hashes:
+                self.assertFalse(tok.cache and tok.cache.entries)
+            tok.tokenizer.return_value = {"input_ids": [42]}
+            self.assertEqual(tok.text_ids(END), [42])
+
+    def test_invalid_native_message(self):
+        tok = self.tokenizer()
+        tok.encoder.encode.side_effect = KeyError("role")
+        with self.assertRaisesRegex(ValueError, "role"):
+            tok.chat_ids([{"content": "missing role"}])
+
+    def test_only_an_explicit_package_loads_native_code(self):
+        with mock.patch("llm_nimbus.server.tokenizer.import_module") as load:
+            module, encoder = mock.Mock(), mock.Mock()
+            module.__file__ = "/trusted/local/tokenization_qwen4.py"
+            load.side_effect = [module, encoder]
+            tok = Tokenizer("served-name", qwen4_package="local")
+            self.assertEqual(
+                load.call_args_list,
+                [
+                    mock.call("local.tokenization_qwen4"),
+                    mock.call("local.encoding_qwen4"),
+                ],
+            )
+            module.Qwen4Tokenizer.from_pretrained.assert_called_once_with(
+                Path("/trusted/local"), local_files_only=True
+            )
+            encoder.Qwen4ChatEncoder.assert_called_once_with(tok.tokenizer)
+        with mock.patch("transformers.AutoTokenizer.from_pretrained") as auto:
+            Tokenizer("local", cache_bytes=0)
+            auto.assert_called_once_with("local", trust_remote_code=False)
 
 
 if __name__ == "__main__":

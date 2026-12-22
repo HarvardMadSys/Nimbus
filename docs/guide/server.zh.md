@@ -27,14 +27,28 @@
 | `--listen` | `127.0.0.1:8000` | 监听地址 `host:port`、带方括号的 IPv6（如 `[::1]:8000`）或 Unix socket（如 `unix:///run/nimbus/router.sock`） |
 | `--lease-socket` | 无 | SGLang 租约专用的 Unix socket 路径，例如 `/run/nimbus/leases.sock` |
 | `--lease-idle-timeout` | `300` | 服务端连续多久未收到上报就撤销租约（秒），设为 `0` 关闭超时 |
+| `--qwen4-tokenizer-package` | 无 | 从可信的本地 Python 包导入 Qwen4 原生分词器和对话编码器。 |
 | `--tokenizer-cache-mib` | `128` | 每个服务进程用于缓存已渲染的提示词前缀、token ID 和前缀哈希的预算，单位为 MiB。设为 `0` 关闭复用。 |
 | `--telemetry` | 无 | 把每条请求的记录追加到指定的 JSONL 文件 |
 | `--poll-interval` | `0.5` | 每隔多少秒核对一次 Nimbus 和引擎记录的负载，设为 `0` 关闭 |
 | `--quiet-requests` | 关 | 不再为每条请求打印调度日志 |
 
-使用 Qwen3.6 等兼容的字节级 BPE 分词器时，Nimbus 可以跨请求、跨会话复用完全相同的文本前缀，复用到完整的 `<|im_end|>` 为止。
-每轮都会重新渲染模板，历史消息或工具定义发生变化时，只复用改动前的完整消息。
-分词器不兼容或找不到安全边界时，Nimbus 会全量分词。缓存预算不包括正在处理的请求和引擎的 KV 缓存。
+Nimbus 每轮都会重新渲染对话，包含历史推理内容和工具定义的改动。
+对于兼容的字节级 BPE 分词器，Nimbus 可以跨会话复用相同的前缀，直到最近一个独立的标记，
+例如 Qwen3.6 的 `<|im_end|>` 或 GLM 的 `<|assistant|>`。
+找不到安全边界时，Nimbus 会全量分词。缓存预算不包括正在处理的请求和引擎的 KV 缓存。
+
+Qwen4 对每个片段单独编码。用户可能在正文里输入 `<|im_end|>`，
+因此只有当片段文本和控制符处理方式都相同时，Nimbus 才会复用它。
+设置 `--tokenizer-cache-mib 0` 会关闭复用，仍使用原生编码。
+
+要处理 Qwen4 文本对话，请安装 `tiktoken`，将与引擎版本一致且已审查的
+`tokenization_qwen4.py`、`encoding_qwen4.py`、`tiktoken.model` 和
+`tokenizer_config.json` 放入可导入的 Python 包，例如在 `/opt/models/fi_qwen4/`
+中放入这些文件和一个空的 `__init__.py`。设置 `PYTHONPATH=/opt/models`，
+校准和启动服务时都传入 `--qwen4-tokenizer-package fi_qwen4`。
+该选项会导入并执行本地 Python 代码。`--model` 仍填引擎对外提供的模型名。
+请使用原生文件，Jinja 兼容模板在正文含控制符字样时可能产生不同的 token ID。
 
 如果 Unix socket 的路径已被占用，Nimbus 会拒绝启动。正常退出时，Nimbus 只删除自己创建的 socket。
 如果上次进程异常退出，先确认没有其他进程在用这个 socket，再手动清理。
