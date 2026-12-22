@@ -60,13 +60,21 @@ The core package still has no required dependencies.
 from llm_nimbus.manager.client import ManagerClient, lease_connection
 from llm_nimbus.manager.contract import lease_path
 
+
 async def configure(profile_json, engine_url, revision):
-    return await ManagerClient().reconcile({
-        "epoch": "0", "revision": revision,
-        "instances": {"gpu": {
-            "engine_url": engine_url, "base_profile_json": profile_json, "enabled": True
-        }},
-    })
+    return await ManagerClient().reconcile(
+        {
+            "epoch": "0",
+            "revision": revision,
+            "instances": {
+                "gpu": {
+                    "engine_url": engine_url,
+                    "base_profile_json": profile_json,
+                    "enabled": True,
+                }
+            },
+        }
+    )
 ```
 
 Send a complete snapshot from one authoritative configuration store. A
