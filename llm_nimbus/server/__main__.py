@@ -61,9 +61,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--engine-url", required=True)
     parser.add_argument(
-        "--qwen4-tokenizer-package",
-        metavar="PACKAGE",
-        help="import the native Qwen4 tokenizer and encoder from this trusted local Python package",
+        "--tokenizer-factory",
+        metavar="MODULE:FUNCTION",
+        help="load a native tokenizer and optional segment renderer from a trusted local function",
     )
     parser.add_argument(
         "--tokenizer-cache-mib",
@@ -173,7 +173,7 @@ def _service(args: argparse.Namespace, profile: Profile) -> Service:
         engine,
         Tokenizer(
             profile.name,
-            qwen4_package=args.qwen4_tokenizer_package,
+            factory=args.tokenizer_factory,
             cache_bytes=args.tokenizer_cache_mib * 1024**2,
             precompute_hashes=args.engine == "sglang",
         ),

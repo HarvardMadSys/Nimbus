@@ -1,4 +1,4 @@
-<!-- Shared verbatim by both languages. Each section is a separate copyable command. -->
+<!-- Shared verbatim by both languages. Each section is a separate copyable example. -->
 
 <!-- --8<-- [start:install] -->
 ```bash
@@ -25,6 +25,22 @@ llama-server -m gpt-oss-20b-mxfp4.gguf --host 127.0.0.1 --port 30000 \
   --cache-ram 0 --load-mode dio -fa on -ngl all -b 512 -ub 512
 ```
 <!-- --8<-- [end:llama] -->
+
+<!-- --8<-- [start:tokenizer-factory] -->
+```python
+from pathlib import Path
+
+from .encoding_qwen4 import Qwen4ChatEncoder
+from .tokenization_qwen4 import Qwen4Tokenizer
+
+
+def load(model):
+    tokenizer = Qwen4Tokenizer.from_pretrained(
+        Path(__file__).parent, local_files_only=True
+    )
+    return tokenizer, Qwen4ChatEncoder(tokenizer).encode
+```
+<!-- --8<-- [end:tokenizer-factory] -->
 
 <!-- --8<-- [start:fit-sglang] -->
 ```bash

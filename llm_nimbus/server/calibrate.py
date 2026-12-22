@@ -87,9 +87,9 @@ def main(argv: list[str] | None = None) -> None:
         "--model", required=True, help="model name for the engine and its tokenizer"
     )
     parser.add_argument(
-        "--qwen4-tokenizer-package",
-        metavar="PACKAGE",
-        help="import the native Qwen4 tokenizer and encoder from this trusted local Python package",
+        "--tokenizer-factory",
+        metavar="MODULE:FUNCTION",
+        help="load a native tokenizer and optional segment renderer from a trusted local function",
     )
     parser.add_argument(
         "--profile",
@@ -108,7 +108,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     seed = Profile.read(args.profile) if args.profile.exists() else None
-    vocab_size = len(load_tokenizer(args.model, args.qwen4_tokenizer_package)[0])
+    vocab_size = len(load_tokenizer(args.model, args.tokenizer_factory)[0])
     try:
         asyncio.run(
             calibrate(

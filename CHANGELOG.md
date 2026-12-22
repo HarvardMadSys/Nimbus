@@ -6,12 +6,11 @@ extra the router as a process, `llm_nimbus/server/`.
 ## Unreleased
 
 - The server computes SGLang prefix hashes alongside tokenization and
-  reuses shared prefixes with compatible Qwen3.6 and GLM tokenizers.
-  Set `--tokenizer-cache-mib` to change the 128 MiB budget or
-  to `0` to disable reuse.
-- Calibration and serving accept `--qwen4-tokenizer-package` for native
-  Qwen4 text chats. Nimbus caches complete segments and preserves literal
-  control-token spellings in user content.
+  discovers safe prefix boundaries from compatible BPE tokenizers. Set
+  `--tokenizer-cache-mib` to change the 128 MiB budget or disable reuse with `0`.
+- Calibration and serving accept `--tokenizer-factory module:function` for
+  native text encoders. Encoders that expose independent segments can
+  reuse them while preserving literal control tokens in user content.
 
 ## 0.3.0, 2026-12-20
 

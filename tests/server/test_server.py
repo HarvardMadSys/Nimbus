@@ -1655,15 +1655,19 @@ class Startup(unittest.TestCase):
                 mock.patch("llm_nimbus.server.__main__.Upstream"),
                 mock.patch("llm_nimbus.server.__main__.uvicorn.run"),
             ):
-                main(["--profile", str(path), "--engine-url", "http://e"])
+                args = ["--profile", str(path), "--engine-url", "http://e"]
+                main(args)
                 tokenizer.assert_called_once_with(
                     "org/model",
-                    qwen4_package=None,
+                    factory=None,
                     cache_bytes=128 * 1024**2,
                     precompute_hashes=True,
                 )
                 self.assertEqual(service.call_args.kwargs["model"], "org/model")
                 self.assertEqual(service.call_args.kwargs["poll_interval_s"], 0.5)
+                main([*args, "--tokenizer-factory", "local:load"])
+                self.assertEqual(tokenizer.call_args.kwargs["factory"], "local:load")
+                self.assertEqual(service.call_args.kwargs["model"], "org/model")
 
     def test_a_profile_without_a_provider_line_needs_the_callers_latency(
         self,

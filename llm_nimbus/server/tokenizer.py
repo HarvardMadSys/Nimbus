@@ -11,9 +11,9 @@ import json
 import sys
 from bisect import bisect_left, insort
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from importlib import import_module
-from pathlib import Path
+from string import punctuation
 from threading import Lock
 from typing import Any, NamedTuple
 
@@ -92,13 +92,11 @@ def call_arguments(call: Any) -> Any:
     return {**call, "function": {**call["function"], "arguments": parsed}}
 
 
-END = "<|im_end|>"
-
-
 class Boundary(NamedTuple):
     text: str
     raw: bytes
     token_id: int
+    overlaps: tuple[bytes, ...]
 
 
 def message_boundary(tokenizer: Any) -> Boundary | None:
@@ -108,13 +106,25 @@ def message_boundary(tokenizer: Any) -> Boundary | None:
     from tokenizers import models, normalizers, pre_tokenizers, processors
 
     backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or not tokenizer.is_fast:
+        return None
+    normalizer, post = backend.normalizer, backend.post_processor
+    if isinstance(normalizer, normalizers.Sequence) and len(normalizer) == 0:
+        normalizer = None
+    # Turning off special tokens alone does not make a template an identity:
+    # e.g. "$A $A" duplicates the input. Accept only the exact passthrough.
+    if isinstance(post, processors.TemplateProcessing):
+        if (
+            post.__getstate__()
+            != processors.TemplateProcessing(single="$A").__getstate__()
+        ):
+            return None
+    elif not isinstance(post, (processors.ByteLevel, type(None))):
+        return None
     if (
-        backend is None
-        or not tokenizer.is_fast
-        or not isinstance(backend.model, models.BPE)
+        not isinstance(backend.model, models.BPE)
         or backend.model.dropout
-        or not isinstance(backend.normalizer, (normalizers.NFC, type(None)))
-        or not isinstance(backend.post_processor, (processors.ByteLevel, type(None)))
+        or not isinstance(normalizer, (normalizers.NFC, type(None)))
         or getattr(tokenizer, "split_special_tokens", False)
         or getattr(backend, "encode_special_tokens", False)
     ):
@@ -127,45 +137,46 @@ def message_boundary(tokenizer: Any) -> Boundary | None:
         isinstance(p, (pre_tokenizers.Split, pre_tokenizers.ByteLevel)) for p in parts
     ):
         return None
+    # Probe the rendered template, not the model name or the Jinja source.
+    # The probe only orders candidates. Isolation must hold for every input.
     tokens = tokenizer.added_tokens_decoder
-    safe = [
-        marker
-        for text in (END, "<|assistant|>")
-        if (marker := isolated_marker(tokens, text)) is not None
-    ]
-    # A vocabulary may reserve both markers. Ask the template which it
-    # emits, even when it constructs a role tag from several pieces.
-    if len(safe) > 1 and tokenizer.chat_template:
+    candidates = []
+    if getattr(tokenizer, "chat_template", None):
         try:
             prompt = tokenizer.apply_chat_template(
                 [{"role": "user", "content": "Hi"}],
                 tokenize=False,
                 add_generation_prompt=True,
             )
-        except (TemplateError, TypeError, ValueError, KeyError):
-            # Some templates require extra inputs even for a single turn.
+            tail = prompt.rpartition("Hi")[2]
+            candidates = tokenizer(tail, add_special_tokens=False)["input_ids"]
+        except (TemplateError, TypeError, ValueError, KeyError, IndexError):
             return None
-        return next((m for m in safe if m.text in prompt), None)
-    return safe[0] if safe else None
-
-
-def isolated_marker(tokens: Mapping[int, Any], text: str) -> Boundary | None:
-    marker = None
-    for index, token in tokens.items():
-        if token.content == text:
-            if (
-                token.special
-                and not token.normalized
-                and not token.single_word
-                and not token.lstrip
-                and not token.rstrip
-            ):
-                marker = Boundary(text, text.encode(), index)
-        elif text in token.content or any(
-            token.content.endswith(text[:i]) for i in range(1, len(text))
+    for index in dict.fromkeys([*candidates, tokenizer.eos_token_id]):
+        token = tokens.get(index)
+        if token is None or not token.special or token.normalized:
+            continue
+        if token.single_word or token.lstrip or token.rstrip:
+            continue
+        text = token.content
+        # An adjacent single_word token must see the same word boundary
+        # as at the start of a suffix, even under Rust's Unicode rules.
+        if not text or text[-1] not in punctuation or text[-1] == "_":
+            continue
+        prefixes = tuple(text[:i] for i in range(1, len(text)))
+        if any(
+            text in other.content or other.content.endswith(prefixes)
+            for i, other in tokens.items()
+            if i != index
         ):
-            return None
-    return marker
+            continue
+        # "aba" appears twice in "ababa". rfind would select the second
+        # while the tokenizer consumes the first. Never cache such a key.
+        overlaps = tuple(
+            (text + text[len(p) :]).encode() for p in prefixes if text.endswith(p)
+        )
+        return Boundary(text, text.encode(), index, overlaps)
+    return None
 
 
 def shared_end(text: bytes, old: bytes, marker: bytes) -> int:
@@ -259,16 +270,21 @@ class PromptCache:
 SEGMENT_END = b"\xff"
 
 
-def load_tokenizer(model: str, qwen4_package: str | None = None) -> tuple[Any, Any]:
-    """Use the engine's tokenizer. Only an explicit operator setting can
-    import a local package containing executable model code."""
-    if qwen4_package:
-        module = import_module(f"{qwen4_package}.tokenization_qwen4")
-        tokenizer = module.Qwen4Tokenizer.from_pretrained(
-            Path(module.__file__).parent, local_files_only=True
-        )
-        encoder = import_module(f"{qwen4_package}.encoding_qwen4")
-        return tokenizer, encoder.Qwen4ChatEncoder(tokenizer)
+def load_tokenizer(
+    model: str, factory: str | None = None
+) -> tuple[Any, Callable | None]:
+    """A trusted factory supplies the tokenizer and optionally a segment
+    renderer. No model profile or request can select executable code."""
+    if factory is not None:
+        module, _, name = factory.partition(":")
+        if not module or not name.isidentifier():
+            raise ValueError("--tokenizer-factory expects module:function")
+        tokenizer, render = getattr(import_module(module), name)(model)
+        if render is not None and not (
+            callable(render) and callable(getattr(tokenizer, "tokenize_segment", None))
+        ):
+            raise TypeError("segment rendering needs a renderer and tokenize_segment")
+        return tokenizer, render
 
     from transformers import AutoTokenizer
 
@@ -285,16 +301,17 @@ class Tokenizer:
         *,
         cache_bytes: int = 128 * 1024**2,
         precompute_hashes: bool = True,
-        qwen4_package: str | None = None,
+        factory: str | None = None,
     ) -> None:
-        self.tokenizer, self.encoder = load_tokenizer(model, qwen4_package)
+        self.tokenizer, self.render_segments = load_tokenizer(model, factory)
+        self.native = factory is not None
         self.precompute_hashes = precompute_hashes
         self.boundary = None
         self.cache = None
         if cache_bytes > 0:
-            if self.encoder is not None:
+            if self.render_segments is not None:
                 self.cache = PromptCache(SEGMENT_END, cache_bytes)
-            elif boundary := message_boundary(self.tokenizer):
+            elif not self.native and (boundary := message_boundary(self.tokenizer)):
                 self.boundary = boundary
                 self.cache = PromptCache(boundary.raw, cache_bytes)
 
@@ -304,47 +321,74 @@ class Tokenizer:
         kwargs: Mapping[str, Any] | None = None,
         tools: list[Any] | None = None,
     ) -> PromptIds:
-        if self.encoder is not None:
-            # Let the model render roles, tools and reasoning. Flattening
-            # its output loses the distinction between literal and control text.
-            try:
-                segments = self.encoder.encode(
+        if not self.native:
+            text = self.tokenizer.apply_chat_template(
+                template_messages(messages),
+                tools=tools,
+                tokenize=False,
+                add_generation_prompt=True,
+                **(kwargs or {}),
+            )
+            return self.text_ids(text)
+
+        # The provider owns message normalization, including tool arguments.
+        try:
+            if self.render_segments is not None:
+                segments = self.render_segments(
                     messages, tools=tools, add_generation_prompt=True, **(kwargs or {})
                 )
                 return self._segment_ids(segments)
-            except (KeyError, AttributeError, IndexError) as error:
-                # The native renderer indexes message and tool fields directly.
-                raise ValueError(f"invalid chat message: {error}") from error
-        text = self.tokenizer.apply_chat_template(
-            template_messages(messages),
-            tools=tools,
-            tokenize=False,
-            add_generation_prompt=True,
-            **(kwargs or {}),
-        )
-        return self.text_ids(text)
+            if kwargs and kwargs.keys() & {
+                "truncation",
+                "padding",
+                "max_length",
+                "return_tensors",
+                "tokenizer_kwargs",
+            }:
+                raise ValueError("chat template variables cannot set encoding options")
+            ids = self.tokenizer.apply_chat_template(
+                messages,
+                tools=tools,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=False,
+                **(kwargs or {}),
+            )
+            return self._assemble(ids)
+        except (KeyError, AttributeError, IndexError) as error:
+            # A native renderer may index message and tool fields directly.
+            raise ValueError(f"invalid chat message: {error}") from error
 
     def _segment_ids(self, segments: list[Any]) -> PromptIds:
+        if any(not isinstance(s.allow_special, bool) for s in segments):
+            raise ValueError("each segment needs a boolean allow_special")
         cache = self.cache
-        if cache is None:
-            return self._assemble(self.encoder.to_tokens(segments))
-        # Both the segmentation and the mode of each segment affect the IDs.
-        key = b"".join(
-            bytes([s.allow_special]) + s.text.encode() + SEGMENT_END for s in segments
-        )
-        _, old, shared = cache.match(key)
-        count = int(shared[-1]) if len(shared) else 0
+        old = None
+        count = start = 0
         ends = np.empty(len(segments), dtype=np.intp)
-        ends[: len(shared)] = shared
+        if cache:
+            # Preserve both segmentation and literal vs control mode.
+            key = b"".join(
+                (b"\x01" if s.allow_special else b"\x00")
+                + s.text.encode()
+                + SEGMENT_END
+                for s in segments
+            )
+            _, old, shared = cache.match(key)
+            start = len(shared)
+            if start:
+                count = int(shared[-1])
+                ends[:start] = shared
         suffix = []
-        for i in range(len(shared), len(segments)):
+        for i in range(start, len(segments)):
             s = segments[i]
             suffix.extend(
                 self.tokenizer.tokenize_segment(s.text, allow_special=s.allow_special)
             )
             ends[i] = count + len(suffix)
         ids = self._assemble(suffix, old, count)
-        cache.remember(key, ids, ends)
+        if cache:
+            cache.remember(key, ids, ends)
         return ids
 
     def text_ids(self, text: str) -> PromptIds:
@@ -360,7 +404,7 @@ class Tokenizer:
                 count = int(shared[-1])
         suffix = self.tokenizer(text, add_special_tokens=False)["input_ids"]
         ids = self._assemble(suffix, old, count)
-        if key is not None:
+        if key is not None and not any(pair in key for pair in boundary.overlaps):
             ends = np.flatnonzero(ids.tokens == boundary.token_id) + 1
             cache.remember(key, ids, ends)
         return ids
@@ -368,7 +412,22 @@ class Tokenizer:
     def _assemble(
         self, suffix: list[int], old: PromptIds | None = None, count: int = 0
     ) -> PromptIds:
-        tokens = np.asarray(suffix, dtype=np.uint32)
+        if self.native:
+            # Validate before narrowing, without a Python loop over long prompts.
+            values = np.asarray(suffix)
+            if (
+                not isinstance(suffix, list)
+                or values.ndim != 1
+                or (values.size and values.dtype.kind not in "iu")
+                or values.min(initial=0) < 0
+                or values.max(initial=0) >= 2**32
+            ):
+                raise ValueError(
+                    "native encoding must return a flat list of uint32 token IDs"
+                )
+            tokens = values.astype(np.uint32, copy=False)
+        else:
+            tokens = np.asarray(suffix, dtype=np.uint32)
         hashes = None
         if self.precompute_hashes:
             previous = old.hashes if old is not None else None

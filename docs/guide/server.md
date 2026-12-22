@@ -29,37 +29,53 @@ start the admission server for your engine.
 | `--listen` | `127.0.0.1:8000` | Bind `host:port`, bracketed IPv6 such as `[::1]:8000`, or a Unix socket such as `unix:///run/nimbus/router.sock` |
 | `--lease-socket` | none | Separate Unix socket path for SGLang leases, e.g. `/run/nimbus/leases.sock` |
 | `--lease-idle-timeout` | `300` | Seconds without a report before a lease expires (`0` disables expiry) |
-| `--qwen4-tokenizer-package` | none | Import the native tokenizer and chat encoder from a trusted local Python package. |
+| `--tokenizer-factory` | none | Load a native text encoder from a trusted local Python function. |
 | `--tokenizer-cache-mib` | `128` | MiB per server for rendered prompt prefixes, token IDs and prefix hashes. Set to `0` to disable reuse. |
 | `--telemetry` | none | Append-only JSONL telemetry file |
 | `--poll-interval` | `0.5` | Load-snapshot consistency check interval in seconds (`0` disables) |
 | `--quiet-requests` | off | Suppress per-request dispatch logs |
 
-Nimbus renders the chat on every request, including any changes to past
-reasoning or tools. Compatible byte-level BPE tokenizers can reuse identical
-prefixes across sessions through an isolated marker such as Qwen3.6's
-`<|im_end|>` or GLM's `<|assistant|>`. Without a safe boundary Nimbus
-encodes the full prompt. The budget excludes requests in progress and the
-engine's KV cache.
-
-Qwen4 encodes each segment separately. A user can type `<|im_end|>` as
-literal text, so Nimbus reuses a segment only when its text and treatment of
-control tokens both match. Setting `--tokenizer-cache-mib 0` keeps native
-encoding and disables reuse.
-
-To serve Qwen4 text chats, install `tiktoken` and put the engine revision's
-reviewed `tokenization_qwen4.py`, `encoding_qwen4.py`, `tiktoken.model` and
-`tokenizer_config.json` together in an importable package, e.g.
-`/opt/models/fi_qwen4/` with an empty `__init__.py`. Set
-`PYTHONPATH=/opt/models` and pass `--qwen4-tokenizer-package fi_qwen4` to
-both calibration and serving. This imports and runs local Python code.
-Use the engine's served name for `--model`. The package supplies only the
-tokenizer. Use the native files, since the Jinja compatibility template
-can produce different IDs for literal control tokens.
-
 For a Unix socket, Nimbus refuses to start if anything already occupies the
-path. On shutdown it removes only its own socket; clear a socket left by a
+path. On shutdown it removes only its own socket. Clear a socket left by a
 crash before restarting.
+
+### Tokenization
+
+Nimbus renders each chat again so changes to reasoning and tools take effect.
+By default it loads `AutoTokenizer` with remote code disabled. For compatible
+BPE tokenizers, Nimbus looks for an isolated special token in a rendered
+chat or at the end of a sequence. It reuses the common prefix through that
+token. If no safe boundary exists, it encodes the full prompt. The cache
+budget excludes requests in progress and the engine's KV cache.
+
+If the engine uses a native encoder, pass the same `--tokenizer-factory module:function`
+to calibration and serving. This executes local Python code. Use a trusted
+package matching the engine revision. The function receives the served
+model name and returns one of two pairs.
+
+- `(tokenizer, None)` encodes the original messages in full with
+  `tokenizer.apply_chat_template(messages, tools=..., add_generation_prompt=True, tokenize=True, return_dict=False, **kwargs)`.
+  It must return a flat list of integer token IDs.
+- `(tokenizer, render)` calls `render(messages, tools=..., add_generation_prompt=True, **kwargs)`.
+  Return a list of independent segments with `text` and a boolean `allow_special`.
+  Nimbus calls `tokenizer.tokenize_segment(text, allow_special=...)` and
+  reuses only complete segments where both fields match.
+
+Both forms must support `len(tokenizer)` for calibration and
+`tokenizer(text, add_special_tokens=False)["input_ids"]` for plain text.
+Keep encoding deterministic and safe for concurrent calls. A cache size
+of `0` keeps the selected encoder.
+
+For example, Qwen4 treats a literal `<|im_end|>` in user text differently
+from a control token. Install `tiktoken` and put the reviewed
+`tokenization_qwen4.py`, `encoding_qwen4.py`, `tiktoken.model` and
+`tokenizer_config.json` in `/opt/models/fi_qwen4/`. Put this function in
+that directory's `__init__.py`.
+
+--8<-- "docs/snippets/deploy.md:tokenizer-factory"
+
+Set `PYTHONPATH=/opt/models` and use `--tokenizer-factory fi_qwen4:load`.
+Keep the engine's served name for `--model`.
 
 ## Engine launch requirements
 
