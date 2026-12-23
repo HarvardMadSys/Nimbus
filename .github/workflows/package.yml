@@ -100,3 +100,27 @@ jobs:
           for module in forbidden_modules:
               assert find_spec(module) is None, f"unexpected installed module: {module}"
           PY
+
+  container:
+    name: Exercise both image modes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          docker build -t nimbus:test .
+          docker run --rm nimbus:test server --help
+          docker run -d --name manager --init -v run:/run/nimbus nimbus:test manager
+          trap 'docker rm -f manager' EXIT
+          for _ in {1..30}; do
+            if docker exec manager python -m llm_nimbus.manager.health; then break; fi
+            sleep 1
+          done
+          docker run --rm -v run:/run/nimbus:ro --entrypoint python nimbus:test -m llm_nimbus.manager.health
+          if docker run --rm -v run:/run/nimbus nimbus:test manager; then
+            echo "a second manager acquired the same directory" >&2
+            exit 1
+          fi

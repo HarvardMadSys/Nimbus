@@ -107,6 +107,14 @@ def main() -> None:
         version, path = run(python, "-I", "-c", PROBE, str(profile), cwd=work).split()
         if Path(path).resolve().is_relative_to(ROOT):
             sys.exit(f"the import found the checkout, {path}, not the wheel")
+        extra = f"{wheel}[client]"
+        run("uv", "pip", "install", "--quiet", "--python", python, extra, cwd=work)
+        probe = (
+            "import importlib.util as u; "
+            "from llm_nimbus.manager.client import ManagerClient, lease_connection; "
+            "assert not any(u.find_spec(n) for n in ('numpy','transformers','fastapi'))"
+        )
+        run(python, "-I", "-c", probe, cwd=work)
         extra = f"{wheel}[sglang]"
         run("uv", "pip", "install", "--quiet", "--python", python, extra, cwd=work)
         parts = "import llm_nimbus.engines.sglang, llm_nimbus.engines.sglang_events"
@@ -120,6 +128,9 @@ def main() -> None:
             usage = run(python, "-I", "-m", command, "--help", cwd=work)
             if f"python -m {command}" not in usage:
                 sys.exit(f"python -m {command} --help printed:\n{usage}")
+        extra = f"{wheel}[manager]"
+        run("uv", "pip", "install", "--quiet", "--python", python, extra, cwd=work)
+        run(python, "-I", "-m", "llm_nimbus.manager", "--help", cwd=work)
         if len(sys.argv) > 1:
             kept = Path(sys.argv[1]).resolve()
             kept.mkdir(parents=True, exist_ok=True)

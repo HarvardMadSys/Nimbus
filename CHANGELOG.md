@@ -3,6 +3,12 @@
 The llm-nimbus distribution: the library in `llm_nimbus/`, and in its server
 extra the router as a process, `llm_nimbus/server/`.
 
+## Unreleased
+
+- Added the local manager, control client and managed lease context. The
+  existing engine profiles, lease frames and HTTP 409 offload contract remain
+  compatible. Server and manager share a multi-architecture container image.
+
 ## 0.3.0, 2026-12-20
 
 - Renamed `fcfs_spillover` to `eager` and `fcfs_cutoff` to `lazy`. Update Python
