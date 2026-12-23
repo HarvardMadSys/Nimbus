@@ -77,6 +77,20 @@ async def configure(profile_json, engine_url, revision):
     )
 ```
 
+Give each enabled engine its own KV event publisher. An omitted
+`kv_events_endpoint` uses the engine host on port 5557. For two engines on
+one host, configure the second publisher and its instance to use another
+port, for example `tcp://gpu-1:5558`. Use one canonical host name per
+publisher. The manager cannot detect DNS aliases or separate tunnels to
+the same publisher.
+
+Before committing an edit, call `validate_update(candidate, previous=current)`
+from `llm_nimbus.manager.contract`. Read existing snapshots with
+`validate_document`. If a backup or older gateway supplies a collision, the
+manager drains all instances sharing that publisher and reports
+`kv_events_conflict` for each. Other engines continue to run. Correct the
+endpoints or disable duplicates and reconcile a newer revision to resume.
+
 Send a complete snapshot from one authoritative configuration store. A
 higher epoch supersedes previous revisions after a restore. Repeated identical
 revisions keep the running process. Read `await ManagerClient().state()` to

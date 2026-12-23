@@ -21,7 +21,7 @@ from aiohttp import web
 
 from llm_nimbus.server.leases import LeaseClient
 
-from .contract import Launch, parse_document
+from .contract import Launch, kv_conflicts, parse_document
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -51,6 +51,8 @@ _CHILD_ENV = (
     "NO_PROXY",
 )
 _ERRORS = {
+    "kv_events_conflict": "Another enabled engine uses this KV events endpoint. "
+    "Set a distinct tcp://host:port for each publisher or disable the other engine.",
     "socket_in_use": "A live listener or an unexpected file occupies a Nimbus socket.",
     "startup_timeout": "Nimbus did not become ready before the startup deadline.",
     "tokenizer_load_failed": "Check the model ID, tokenizer cache and access token.",
@@ -131,14 +133,19 @@ class _Instance:
 
     def status(self) -> dict:
         proc = self.process
+        error = (
+            "kv_events_conflict"
+            if self.directory.name in self.manager.conflicts
+            else self.error
+        )
         return {
             "state": self.state,
             "pid": proc.pid if proc and proc.returncode is None else None,
             "uptime_sec": int(time.monotonic() - self.started) if proc else 0,
             "restart_count": max(0, self.starts - 1),
             "draining_requests": self.draining,
-            "error_code": self.error,
-            "error_summary": _ERRORS.get(self.error),
+            "error_code": error,
+            "error_summary": _ERRORS.get(error),
             "router_state": self.router,
         }
 
@@ -334,10 +341,14 @@ class _Instance:
             launch = self.wanted
             self.changed.clear()
             self.state = "starting"
-            # During a delete/recreate or an engine swap, another old generation
-            # can still be draining on this host and port.
+            # A previous revision can still own the engine or its publisher
+            # while draining, even if the new snapshot has no conflicts.
             if any(
-                other.active and other.active.address == launch.address
+                other.active
+                and (
+                    other.active.address == launch.address
+                    or other.active.kv_address == launch.kv_address
+                )
                 for other in self.manager.instances.values()
                 if other is not self
             ):
@@ -389,6 +400,7 @@ class Manager:
         self.snapshot = directory / "state.json"
         self.document = {"epoch": "0", "revision": 0, "instances": {}}
         self.instances: dict[str, _Instance] = {}
+        self.conflicts: set[str] = set()
         self.token: str | None = None
         self.applied = True
 
@@ -438,10 +450,16 @@ class Manager:
         # snapshot if an I/O error prevents publishing one of its gates.
         self.applied = False
         self.document, self.token = doc, token
+        # The gateway may already have committed this snapshot. Retain its
+        # revision and drain every ambiguous subscriber without guessing an owner.
+        self.conflicts = {
+            key for group in kv_conflicts(launches).values() for key in group
+        }
         for key in self.instances.keys() | doc["instances"].keys():
             if key not in self.instances:
                 self.instances[key] = _Instance(self.directory / key, self)
-            self.instances[key].configure(launches.get(key), force_id == key)
+            target = None if key in self.conflicts else launches.get(key)
+            self.instances[key].configure(target, force_id == key)
         self.applied = True
 
     async def _start(self, app: web.Application) -> None:

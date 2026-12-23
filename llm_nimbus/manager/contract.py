@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -205,10 +206,44 @@ class Launch:
     profile: Profile
     generation: int
 
+    @property
+    def kv_address(self) -> tuple[str, int]:
+        """The actual publisher, including the default port and any tunnel override."""
+        url = URL(self.kv)
+        host = url.raw_host
+        # SGLang's subscriber substitutes the engine host for a wildcard.
+        if host in ("0.0.0.0", "::"):
+            host = URL(self.engine).raw_host
+        assert host and url.port
+        return host.rstrip("."), url.port
+
+
+def kv_conflicts(launches: dict[str, Launch]) -> dict[tuple[str, int], set[str]]:
+    """Group enabled instances that would consume the same event stream."""
+    publishers = defaultdict(set)
+    for key, launch in launches.items():
+        publishers[launch.kv_address].add(key)
+    return {address: keys for address, keys in publishers.items() if len(keys) > 1}
+
 
 def validate_document(doc: dict) -> dict:
-    """Validate a complete snapshot, including uniqueness by engine host and port."""
+    """Read a stored snapshot, including older ones with shared KV publishers."""
     return parse_document(doc)[0]
+
+
+def validate_update(doc: dict, *, previous: dict | None = None) -> dict:
+    """Reject new conflicts before saving. Allow old ones to be repaired in stages."""
+    snapshot, launches = parse_document(doc)
+    conflicts = kv_conflicts(launches)
+    if conflicts:
+        old = kv_conflicts(parse_document(previous)[1]) if previous is not None else {}
+        for address, keys in conflicts.items():
+            if not keys <= old.get(address, set()):
+                raise ValueError(
+                    "Duplicate Nimbus KV events endpoint. Set a distinct tcp://host:port "
+                    "for each enabled engine. An empty endpoint uses the engine host on port 5557."
+                )
+    return snapshot
 
 
 def parse_document(doc: dict) -> tuple[dict, dict[str, Launch]]:
