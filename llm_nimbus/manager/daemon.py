@@ -13,17 +13,15 @@ import stat
 import sys
 import time
 from contextlib import suppress
-from dataclasses import dataclass
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
 import aiohttp
 from aiohttp import web
-from yarl import URL
 
 from llm_nimbus.server.leases import LeaseClient
 
-from .contract import effective_profile, validate_document
+from .contract import Launch, parse_document
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -87,46 +85,19 @@ def _cleanup_stale_socket(path: Path) -> None:
         raise FileExistsError(f"Nimbus socket path already occupied: {path}")
 
 
-@dataclass(frozen=True)
-class _Launch:
-    """Only a change in these fields requires replacing a running server."""
-
-    engine: str
-    policy: str
-    kv: str
-    profile: str
-    generation: int
-
-    @classmethod
-    def from_spec(cls, spec: dict) -> _Launch:
-        return cls(
-            spec["engine_url"],
-            spec["policy"],
-            # Never let /server_info choose a new host or a local IPC socket.
-            spec["kv_events_endpoint"]
-            or str(URL(spec["engine_url"]).with_scheme("tcp").with_port(5557)),
-            effective_profile(spec).to_json(),
-            spec["restart_generation"],
-        )
-
-    @property
-    def address(self) -> tuple:
-        url = URL(self.engine)
-        return url.host, url.port
-
-
 class _Instance:
     def __init__(self, directory: Path, manager: Manager) -> None:
         self.directory = directory
         self.manager = manager
         self.bypass = directory / "bypass"
         self.lock = directory / "gate.lock"
+        self.binding = directory / "binding"
         self.process: asyncio.subprocess.Process | None = None
         self.boot_id = ""
         self.task: asyncio.Task | None = None
         self.changed = asyncio.Event()
-        self.wanted: _Launch | None = None
-        self.active: _Launch | None = None
+        self.wanted: Launch | None = None
+        self.active: Launch | None = None
         self.force = False
         self.state = "stopped"
         self.starts = 0
@@ -135,39 +106,35 @@ class _Instance:
         self.router: dict | None = None
         self.draining = 0
 
-    def configure(self, target: _Launch | None, force: bool) -> None:
+    def configure(self, target: Launch | None, force: bool) -> None:
         self.directory.mkdir(mode=0o700, exist_ok=True)
         if self.directory.is_symlink():
             raise ValueError("Refusing a symlinked Nimbus instance directory")
         if not self.lock.exists():
             self.lock.touch(mode=0o600, exist_ok=False)
-        if self.wanted == target and self.task and not self.task.done() and not force:
+        running = self.task is not None and not self.task.done()
+        if running and self.wanted == target and not force:
             return
-        if self.active is not None and (self.active != target or force):
-            _write(self.bypass, "nimbus_draining")
-            self.state = "draining"
-        elif target is None:
+        # Keep workers out until a new binding has passed the Hello handshake.
+        if self.active is None and target is None:
             _write(self.bypass, "nimbus_disabled")
-        elif self.active is None:
-            # Do not accept a request using a previous generation's origin
-            # before both the new endpoint and the Hello handshake are ready.
+        elif self.active != target or force:
             _write(self.bypass, "nimbus_draining")
-            self.state = "starting"
+            self.state = "draining" if self.active else "starting"
         self.wanted = target
         self.force |= force and self.active is not None
         self.changed.set()
-        if not self.task or self.task.done():
+        if not running:
             self.task = asyncio.create_task(
                 self._run(), name=f"nimbus-{self.directory.name}"
             )
 
     def status(self) -> dict:
+        proc = self.process
         return {
             "state": self.state,
-            "pid": self.process.pid
-            if self.process and self.process.returncode is None
-            else None,
-            "uptime_sec": int(time.monotonic() - self.started) if self.process else 0,
+            "pid": proc.pid if proc and proc.returncode is None else None,
+            "uptime_sec": int(time.monotonic() - self.started) if proc else 0,
             "restart_count": max(0, self.starts - 1),
             "draining_requests": self.draining,
             "error_code": self.error,
@@ -178,13 +145,12 @@ class _Instance:
     async def _probe(self, *, startup: bool = False) -> dict | None:
         if not self.process or self.process.returncode is not None:
             return None
+        path = str(self.directory / "admin.sock")
         try:
             async with (
                 asyncio.timeout(1),
                 aiohttp.ClientSession(
-                    connector=aiohttp.UnixConnector(
-                        path=str(self.directory / "admin.sock")
-                    ),
+                    connector=aiohttp.UnixConnector(path=path),
                     base_url="http://localhost",
                     raise_for_status=True,
                 ) as session,
@@ -285,91 +251,82 @@ class _Instance:
                 elif "upstream.py" in text or "ConnectError" in text:
                     self.error = "engine_unreachable"
 
-    async def _serve(self, launch: _Launch) -> None:
+    async def _spawn(
+        self, launch: Launch, token: str | None
+    ) -> asyncio.subprocess.Process:
         # Never let a stale worker pair the previous engine with a new
         # listener (including an unrelated process occupying the socket).
-        (self.directory / "binding").unlink(missing_ok=True)
+        self.binding.unlink(missing_ok=True)
         for name in ("lease.sock", "admin.sock"):
             _cleanup_stale_socket(self.directory / name)
         profile = self.directory / "profile.json"
-        _write(profile, launch.profile)
-        args = [
+        _write(profile, launch.profile.to_json())
+        env = {
+            key: value for key in _CHILD_ENV if (value := os.getenv(key)) is not None
+        }
+        if token:
+            env["HF_TOKEN"] = token
+        proc = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
             "llm_nimbus.server",
             "--quiet-requests",
-            "--engine",
-            "sglang",
-            "--engine-url",
-            launch.engine,
-            "--policy",
-            launch.policy,
-            "--profile",
-            str(profile),
-            "--listen",
-            f"unix://{self.directory}/admin.sock",
-            "--lease-socket",
-            str(self.directory / "lease.sock"),
-            "--kv-events-endpoint",
-            launch.kv,
-        ]
-        env = {
-            key: value for key in _CHILD_ENV if (value := os.getenv(key)) is not None
-        }
-        if self.manager.token:
-            env["HF_TOKEN"] = self.manager.token
-        self.process = proc = await asyncio.create_subprocess_exec(
-            *args,
+            "--engine=sglang",
+            f"--engine-url={launch.engine}",
+            f"--policy={launch.policy}",
+            f"--profile={profile}",
+            f"--listen=unix://{self.directory}/admin.sock",
+            f"--lease-socket={self.directory}/lease.sock",
+            f"--kv-events-endpoint={launch.kv}",
             env=env,
             stderr=asyncio.subprocess.PIPE,
             limit=2**20,
         )
         self.starts += 1
         self.started = time.monotonic()
-        logs = asyncio.create_task(self._logs(proc, env.get("HF_TOKEN")))
+        return proc
+
+    async def _serve(self, launch: Launch, proc: asyncio.subprocess.Process) -> None:
+        while proc.returncode is None and launch == self.wanted and not self.force:
+            self.router = await self._probe(startup=True)
+            if self.router is not None:
+                if self.wanted != launch or self.force:
+                    return
+                _write(self.binding, f"{self.boot_id}\n{launch.engine}")
+                self.bypass.unlink(missing_ok=True)
+                self.state, self.error = "running", None
+                break
+            if time.monotonic() - self.started > 180:
+                self.error = "startup_timeout"
+                return
+            await self._wait(0.15)
+        else:
+            return
+
+        self.changed.clear()
+        proc_exit = asyncio.create_task(proc.wait())
+        change = asyncio.create_task(self.changed.wait())
         try:
-            while proc.returncode is None and launch == self.wanted and not self.force:
-                self.router = await self._probe(startup=True)
-                if self.router is not None:
-                    if self.wanted != launch or self.force:
-                        return
-                    _write(
-                        self.directory / "binding", f"{self.boot_id}\n{launch.engine}"
-                    )
-                    self.bypass.unlink(missing_ok=True)
-                    self.state, self.error = "running", None
-                    break
-                if time.monotonic() - self.started > 180:
-                    self.error = "startup_timeout"
-                    return
-                await self._wait(0.15)
-            if self.state == "running":
-                self.changed.clear()
-                proc_exit = asyncio.create_task(proc.wait())
-                change = asyncio.create_task(self.changed.wait())
-                try:
-                    await asyncio.wait(
-                        (proc_exit, change), return_when=asyncio.FIRST_COMPLETED
-                    )
-                finally:
-                    proc_exit.cancel()
-                    change.cancel()
-                if proc.returncode is not None:
-                    self.error = "child_exited"
-                    return
-                # A last complete frame may still be buffered when a worker
-                # drops its shared lock. Confirm a second empty snapshot.
-                self.changed.clear()
-                idle = False
-                while proc.returncode is None and not self.force:
-                    empty = await self._idle()
-                    if idle and empty:
-                        break
-                    idle = empty
-                    await self._wait(0.25)
+            await asyncio.wait((proc_exit, change), return_when=asyncio.FIRST_COMPLETED)
         finally:
-            await self._stop()
-            await logs
+            proc_exit.cancel()
+            change.cancel()
+        if proc.returncode is not None:
+            self.error = "child_exited"
+            return
+        await self._drain(proc)
+
+    async def _drain(self, proc: asyncio.subprocess.Process) -> None:
+        # A last complete frame may still be buffered when a worker
+        # drops its shared lock. Confirm a second empty snapshot.
+        self.changed.clear()
+        idle = False
+        while proc.returncode is None and not self.force:
+            empty = await self._idle()
+            if idle and empty:
+                break
+            idle = empty
+            await self._wait(0.25)
 
     async def _run(self) -> None:
         delay = 1
@@ -387,8 +344,12 @@ class _Instance:
                 await self._wait(0.25)
                 continue
             self.active = launch
+            logs = None
             try:
-                await self._serve(launch)
+                token = self.manager.token
+                self.process = await self._spawn(launch, token)
+                logs = asyncio.create_task(self._logs(self.process, token))
+                await self._serve(launch, self.process)
             except FileExistsError:
                 self.error = "socket_in_use"
             except OSError:
@@ -396,6 +357,8 @@ class _Instance:
                 _LOG.exception("Could not start Nimbus %s", self.directory.name)
             finally:
                 await self._stop()
+                if logs is not None:
+                    await logs
             if self.wanted != launch or self.state == "draining":
                 # A stop followed immediately by start can restore the same
                 # spec while its previous generation is still draining.
@@ -404,7 +367,7 @@ class _Instance:
             self.error = self.error or "startup_failed"
             self.state = "backoff"
             # A crash must surface as an engine failure, never a planned stop.
-            (self.directory / "binding").unlink(missing_ok=True)
+            self.binding.unlink(missing_ok=True)
             self.bypass.unlink(missing_ok=True)
             if self.started and time.monotonic() - self.started > 60:
                 delay = 1
@@ -413,8 +376,8 @@ class _Instance:
         _write(self.bypass, "nimbus_disabled")
         self.state, self.error = "stopped", None
         if self.directory.name not in self.manager.document["instances"]:
-            for name in ("profile.json", "binding"):
-                (self.directory / name).unlink(missing_ok=True)
+            (self.directory / "profile.json").unlink(missing_ok=True)
+            self.binding.unlink(missing_ok=True)
             self.manager.instances.pop(self.directory.name, None)
 
 
@@ -439,7 +402,7 @@ class Manager:
         restoring: bool = False,
     ) -> None:
         """Fence stale gateway workers, including those predating a backup restore."""
-        doc = validate_document(doc)
+        doc, launches = parse_document(doc)
         version = int(doc["epoch"]), doc["revision"]
         current = int(self.document["epoch"]), self.document["revision"]
         if not restoring and version < current:
@@ -476,11 +439,9 @@ class Manager:
         self.applied = False
         self.document, self.token = doc, token
         for key in self.instances.keys() | doc["instances"].keys():
-            spec = doc["instances"].get(key)
-            target = _Launch.from_spec(spec) if spec and spec["enabled"] else None
             if key not in self.instances:
                 self.instances[key] = _Instance(self.directory / key, self)
-            self.instances[key].configure(target, force_id == key)
+            self.instances[key].configure(launches.get(key), force_id == key)
         self.applied = True
 
     async def _start(self, app: web.Application) -> None:
@@ -496,12 +457,11 @@ class Manager:
     async def _handle(self, request: web.Request) -> web.Response:
         if request.method == "PUT":
             try:
+                pid = request.query.get("force_pid")
                 self.apply(
                     await request.json(),
                     force_id=request.query.get("force_id"),
-                    force_pid=int(request.query["force_pid"])
-                    if "force_pid" in request.query
-                    else None,
+                    force_pid=int(pid) if pid is not None else None,
                     token=request.headers.get("X-HF-Token"),
                 )
             except ValueError as exc:
@@ -512,14 +472,10 @@ class Manager:
             await asyncio.gather(
                 *(child.refresh() for child in self.instances.values())
             )
+        states = {key: child.status() for key, child in self.instances.items()}
+        revision = self.document["revision"] if self.applied else None
         return web.json_response(
-            {
-                "epoch": self.document["epoch"],
-                "revision": self.document["revision"] if self.applied else None,
-                "instances": {
-                    key: child.status() for key, child in self.instances.items()
-                },
-            }
+            {"epoch": self.document["epoch"], "revision": revision, "instances": states}
         )
 
     def app(self) -> web.Application:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import msgspec
 from yarl import URL
 
-from llm_nimbus.profile import Profile
+from llm_nimbus import POLICIES, Profile
 
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}")
 _SPEC_KEYS = {
@@ -110,7 +110,8 @@ def effective_profile(spec: dict) -> Profile:
         raise ValueError("Expected an object for slo_override")
     try:
         profile = Profile.from_json(raw)
-        profile = replace(profile, slo=replace(profile.slo, **(changes or {})))
+        if changes:
+            profile = replace(profile, slo=replace(profile.slo, **changes))
         # The SDK reads untyped JSON. Check nested dataclass types and reject
         # non-finite values before the desired state can reach storage.
         profile = msgspec.json.decode(profile.to_json(), type=Profile)
@@ -159,6 +160,10 @@ def _counter(value: Any) -> int:
 
 def validate_instance(instance_id: str, spec: dict) -> dict:
     """Reject unknown fields, unsafe addresses and invalid launch parameters."""
+    return _instance(instance_id, spec)[0]
+
+
+def _instance(instance_id: str, spec: dict) -> tuple[dict, Profile]:
     lease_path(instance_id)
     if not isinstance(spec, dict) or spec.keys() - _SPEC_KEYS:
         raise ValueError("Unknown Nimbus instance fields")
@@ -167,7 +172,7 @@ def validate_instance(instance_id: str, spec: dict) -> dict:
     policy = spec.get("policy", "certified_commit")
     if not isinstance(label, str) or len(label) > 200 or type(enabled) is not bool:
         raise ValueError("Invalid Nimbus instance label or enabled flag")
-    if policy not in ("certified_commit", "eager", "lazy"):
+    if not isinstance(policy, str) or policy not in POLICIES:
         raise ValueError("Unknown Nimbus policy")
     kv = spec.get("kv_events_endpoint")
     if kv is not None:
@@ -176,8 +181,7 @@ def validate_instance(instance_id: str, spec: dict) -> dict:
             raise ValueError("Expected a TCP KV events endpoint with host and port")
         kv = str(endpoint).rstrip("/")
     engine = normalize_engine_url(spec.get("engine_url"))
-    effective_profile(spec)
-    return dict(
+    normalized = dict(
         spec,
         label=label.strip(),
         enabled=enabled,
@@ -187,10 +191,28 @@ def validate_instance(instance_id: str, spec: dict) -> dict:
         slo_override=spec.get("slo_override"),
         restart_generation=_counter(spec.get("restart_generation", 0)),
     )
+    return normalized, effective_profile(normalized)
+
+
+@dataclass(frozen=True, slots=True)
+class Launch:
+    """The fields that require replacing a running server when they change."""
+
+    engine: str
+    address: tuple[str, int]
+    policy: str
+    kv: str
+    profile: Profile
+    generation: int
 
 
 def validate_document(doc: dict) -> dict:
     """Validate a complete snapshot, including uniqueness by engine host and port."""
+    return parse_document(doc)[0]
+
+
+def parse_document(doc: dict) -> tuple[dict, dict[str, Launch]]:
+    """Keep the normalized snapshot separate from the derived server arguments."""
     if not isinstance(doc, dict) or set(doc) != {"epoch", "revision", "instances"}:
         raise ValueError("Expected a complete Nimbus configuration")
     epoch = doc["epoch"]
@@ -199,20 +221,31 @@ def validate_document(doc: dict) -> dict:
     if not isinstance(doc["instances"], dict):
         raise ValueError("Expected an instance map")  # noqa: TRY004 - invalid wire value
     instances = {}
+    launches = {}
     addresses = set()
     for key, value in doc["instances"].items():
-        spec = validate_instance(key, value)
+        spec, profile = _instance(key, value)
         url = URL(spec["engine_url"])
         address = (url.host, url.port)
         if address in addresses:
             raise ValueError("Duplicate Nimbus engine host and port")
         addresses.add(address)
         instances[key] = spec
-    result = {
-        "epoch": epoch,
-        "revision": _counter(doc["revision"]),
-        "instances": instances,
-    }
+        if spec["enabled"]:
+            # Never let /server_info choose a new host or a local IPC socket.
+            kv = spec["kv_events_endpoint"] or str(
+                url.with_scheme("tcp").with_port(5557)
+            )
+            launches[key] = Launch(
+                spec["engine_url"],
+                address,
+                spec["policy"],
+                kv,
+                profile,
+                spec["restart_generation"],
+            )
+    revision = _counter(doc["revision"])
+    result = {"epoch": epoch, "revision": revision, "instances": instances}
     if len(json.dumps(result, allow_nan=False)) >= 16 * 1024 * 1024:
         raise ValueError("Nimbus instance configuration exceeds 16 MB")
-    return result
+    return result, launches

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import fcntl
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -86,37 +86,29 @@ class ManagedBypass(Exception):
         super().__init__(reason)
 
 
-@contextmanager
-def _managed_gate(path: str, url: str) -> Iterator[str | None]:
-    # A shared lock spans the pre-lease tokenizer gap as well as the stream.
-    # A worker crash closes the descriptor, so draining never needs a timeout.
+def _hold_gate(stack: AsyncExitStack, path: str, url: str) -> str | None:
+    """Lock before tokenization and keep the file open through the last token."""
     if managed_id(path) is None:
-        yield None
-        return
+        return None
     directory = Path(path).parent
-    with ExitStack() as stack:
-        try:
-            gate = stack.enter_context((directory / "gate.lock").open("rb"))
-            fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            with suppress(FileNotFoundError):
-                reason = (directory / "bypass").read_text()
-                if reason not in ("nimbus_draining", "nimbus_disabled"):
-                    raise ValueError("Invalid Nimbus gate")
-                raise ManagedBypass(reason)
-            # Check the actual running generation, even on a worker whose
-            # catalog snapshot has not caught up with an engine move.
-            boot_id, engine = (directory / "binding").read_text().splitlines()
-            if not boot_id or str(URL(url).origin()) != engine:
-                raise aiohttp.ClientConnectionError(
-                    "Nimbus managed engine_url mismatch"
-                )
-        except BlockingIOError as exc:
-            raise ManagedBypass("nimbus_draining") from exc
-        except (OSError, ValueError) as exc:
-            raise aiohttp.ClientConnectionError(
-                "Nimbus managed instance unavailable"
-            ) from exc
-        yield boot_id
+    try:
+        gate = stack.enter_context((directory / "gate.lock").open("rb"))
+        fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with suppress(FileNotFoundError):
+            reason = (directory / "bypass").read_text()
+            if reason not in ("nimbus_draining", "nimbus_disabled"):
+                raise ValueError("Invalid Nimbus gate")
+            raise ManagedBypass(reason)
+        boot_id, engine = (directory / "binding").read_text().splitlines()
+        if not boot_id or str(URL(url).origin()) != engine:
+            raise aiohttp.ClientConnectionError("Nimbus managed engine_url mismatch")
+    except BlockingIOError as exc:
+        raise ManagedBypass("nimbus_draining") from exc
+    except (OSError, ValueError) as exc:
+        raise aiohttp.ClientConnectionError(
+            "Nimbus managed instance unavailable"
+        ) from exc
+    return boot_id
 
 
 @asynccontextmanager
@@ -132,17 +124,12 @@ async def lease_connection(
     the plain lease protocol. A supplied connection pool retains ownership of
     its connections. With no pool the SDK closes the connection on exit.
     """
-    with _managed_gate(path, engine_url) as boot_id:
+    async with AsyncExitStack() as stack:
+        boot_id = _hold_gate(stack, path, engine_url)
         if connect is None:
-            async with LeaseClient(path) as client:
-                _verify(client, boot_id)
-                yield client
+            client = await stack.enter_async_context(LeaseClient(path))
         else:
             client = await connect(path)
-            _verify(client, boot_id)
-            yield client
-
-
-def _verify(client: LeaseClient, boot_id: str | None) -> None:
-    if boot_id is not None and client.hello.boot_id != boot_id:
-        raise aiohttp.ClientConnectionError("Nimbus managed process changed")
+        if boot_id is not None and client.hello.boot_id != boot_id:
+            raise aiohttp.ClientConnectionError("Nimbus managed process changed")
+        yield client
