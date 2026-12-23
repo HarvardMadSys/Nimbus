@@ -82,6 +82,112 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(contract.parse_document(snapshot), (snapshot, launches))
         self.assertEqual(contract.parse_document(document(2))[1], {})
 
+    def test_only_enabled_engines_reserve_the_effective_publisher(self):
+        for first, second in [
+            (None, None),
+            (None, "tcp://SGLANG.:05557/"),
+            (None, "tcp://0.0.0.0:5557"),
+            (None, "tcp://[::]:5557"),
+            ("tcp://tunnel:6000", "tcp://TUNNEL:6000"),
+            ("tcp://[::1]:6000", "tcp://[0:0::1]:6000"),
+        ]:
+            with self.subTest(first=first, second=second):
+                doc = document(1, enabled=True, kv_events_endpoint=first)
+                spec = SPEC | {
+                    "engine_url": "http://sglang:30001",
+                    "kv_events_endpoint": second,
+                }
+                doc["instances"]["b"] = spec
+                before = contract.validate_update(doc)
+                spec["enabled"] = True
+                with self.assertRaisesRegex(ValueError, "Duplicate Nimbus KV events"):
+                    contract.validate_update(doc, previous=before)
+                spec["kv_events_endpoint"] = "tcp://sglang:5558"
+                contract.validate_update(doc, previous=before)
+
+    def test_legacy_conflicts_can_shrink_but_cannot_gain_an_owner(self):
+        doc = document(1, enabled=True)
+        for port in (30001, 30002):
+            doc["instances"][str(port)] = SPEC | {
+                "engine_url": f"http://sglang:{port}",
+                "enabled": True,
+            }
+        before = contract.validate_document(doc)
+        doc["instances"]["gpu"]["enabled"] = False
+        partial = contract.validate_update(doc, previous=before)
+        doc["instances"]["gpu"]["enabled"] = True
+        doc["instances"]["30001"]["enabled"] = False
+        with self.assertRaisesRegex(ValueError, "Duplicate Nimbus KV events"):
+            contract.validate_update(doc, previous=partial)
+
+    async def test_conflicts_survive_restore_without_starting_ambiguous_subscribers(
+        self,
+    ):
+        doc = document(7, enabled=True)
+        doc["instances"]["b"] = SPEC | {
+            "engine_url": "http://sglang:30001",
+            "enabled": True,
+        }
+        doc["instances"]["other"] = SPEC | {
+            "engine_url": "http://other:30000",
+            "enabled": True,
+        }
+        manager = daemon.Manager(self.root)
+        manager.snapshot.write_text(json.dumps(doc))
+        # Hold healthy launches at process creation so we can inspect ownership.
+        starts = asyncio.Queue()
+
+        async def spawn(child, launch, token):
+            starts.put_nowait(child.directory.name)
+            await asyncio.Future()
+
+        self.enterContext(patch.object(daemon._Instance, "_spawn", spawn))
+        async with asyncio.timeout(3):
+            await manager._start(manager.app())
+            try:
+                self.assertEqual(await starts.get(), "other")
+                manager.apply(doc)
+                for key in ("gpu", "b"):
+                    child = manager.instances[key]
+                    await child.task
+                    self.assertEqual(child.status()["error_code"], "kv_events_conflict")
+                    self.assertEqual(child.bypass.read_text(), "nimbus_disabled")
+                self.assertEqual(json.loads(manager.snapshot.read_text()), doc)
+                self.assertTrue(starts.empty())
+                doc["instances"]["b"]["kv_events_endpoint"] = "tcp://sglang:5558"
+                manager.apply(doc | {"revision": 8})
+                self.assertEqual({await starts.get(), await starts.get()}, {"gpu", "b"})
+                self.assertTrue(starts.empty())
+                for child in manager.instances.values():
+                    self.assertIsNone(child.status()["error_code"])
+            finally:
+                for child in manager.instances.values():
+                    child.task.cancel()
+                await asyncio.gather(
+                    *(c.task for c in manager.instances.values()),
+                    return_exceptions=True,
+                )
+
+    async def test_publisher_handoff_waits_for_previous_generation(self):
+        manager = daemon.Manager(self.root)
+        old = manager.instances["old"] = daemon._Instance(self.root / "old", manager)
+        old.active = contract.parse_document(document(1, enabled=True))[1]["gpu"]
+        child = daemon._Instance(self.root / "new", manager)
+        child.wanted = contract.parse_document(
+            document(2, enabled=True, engine_url="http://sglang:30001")
+        )[1]["gpu"]
+
+        async def drained(_):
+            self.assertIsNone(child.active)
+            old.active = None
+
+        child._wait = AsyncMock(side_effect=drained)
+        child._spawn = AsyncMock(side_effect=asyncio.CancelledError)
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(child._run(), 2)
+        child._wait.assert_awaited_once()
+        child._spawn.assert_awaited_once()
+
     def test_invalid_spec(self):
         for change in [
             {"policy": "other"},
