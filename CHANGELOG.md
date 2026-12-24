@@ -5,10 +5,10 @@ extra the router as a process, `llm_nimbus/server/`.
 
 ## Unreleased
 
-- The server computes SGLang prefix hashes alongside tokenization and
-  reuses complete message prefixes with compatible tokenizers such as
-  Qwen3.6. Set `--tokenizer-cache-mib` to change the 128 MiB budget or
-  to `0` to disable reuse.
+- The server reuses identical prompt prefixes and SGLang hashes across
+  requests when it finds a safe token boundary. The default cache holds
+  up to 128 MiB per server. Set `--tokenizer-cache-mib 0` when starting
+  the server directly to disable reuse.
 - Added the local manager, control client and managed lease context. The
   existing engine profiles, lease frames and HTTP 409 offload contract remain
   compatible. Server and manager share a multi-architecture container image.

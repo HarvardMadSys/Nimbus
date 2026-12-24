@@ -12,8 +12,9 @@ import sys
 from bisect import bisect_left, insort
 from collections import OrderedDict
 from collections.abc import Mapping
+from string import punctuation
 from threading import Lock
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -90,23 +91,39 @@ def call_arguments(call: Any) -> Any:
     return {**call, "function": {**call["function"], "arguments": parsed}}
 
 
-END = "<|im_end|>"
-END_BYTES = END.encode()
+class Boundary(NamedTuple):
+    text: str
+    raw: bytes
+    token_id: int
+    overlaps: tuple[bytes, ...]
 
 
-def message_end(tokenizer: Any) -> int | None:
+def message_boundary(tokenizer: Any) -> Boundary | None:
     """A literal delimiter isolated before normalization and pre-tokenization.
     A longer added token spanning the cut could change how it was matched."""
+    from jinja2 import TemplateError
     from tokenizers import models, normalizers, pre_tokenizers, processors
 
     backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or not tokenizer.is_fast:
+        return None
+    normalizer, post = backend.normalizer, backend.post_processor
+    if isinstance(normalizer, normalizers.Sequence) and len(normalizer) == 0:
+        normalizer = None
+    # Turning off special tokens alone does not make a template an identity:
+    # e.g. "$A $A" duplicates the input. Accept only the exact passthrough.
+    if isinstance(post, processors.TemplateProcessing):
+        if (
+            post.__getstate__()
+            != processors.TemplateProcessing(single="$A").__getstate__()
+        ):
+            return None
+    elif not isinstance(post, (processors.ByteLevel, type(None))):
+        return None
     if (
-        backend is None
-        or not tokenizer.is_fast
-        or not isinstance(backend.model, models.BPE)
+        not isinstance(backend.model, models.BPE)
         or backend.model.dropout
-        or not isinstance(backend.normalizer, (normalizers.NFC, type(None)))
-        or not isinstance(backend.post_processor, (processors.ByteLevel, type(None)))
+        or not isinstance(normalizer, (normalizers.NFC, type(None)))
         or getattr(tokenizer, "split_special_tokens", False)
         or getattr(backend, "encode_special_tokens", False)
     ):
@@ -119,26 +136,50 @@ def message_end(tokenizer: Any) -> int | None:
         isinstance(p, (pre_tokenizers.Split, pre_tokenizers.ByteLevel)) for p in parts
     ):
         return None
-    marker = None
-    for index, token in tokenizer.added_tokens_decoder.items():
-        if token.content == END:
-            if (
-                token.special
-                and not token.normalized
-                and not token.single_word
-                and not token.lstrip
-                and not token.rstrip
-            ):
-                marker = index
-        elif END in token.content or any(
-            token.content.endswith(END[:i]) for i in range(1, len(END))
-        ):
+    # Probe the rendered template, not the model name or the Jinja source.
+    # The probe only orders candidates. Isolation must hold for every input.
+    tokens = tokenizer.added_tokens_decoder
+    candidates = []
+    if getattr(tokenizer, "chat_template", None):
+        try:
+            prompt = tokenizer.apply_chat_template(
+                [{"role": "user", "content": "Hi"}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            tail = prompt.rpartition("Hi")[2]
+            candidates = tokenizer(tail, add_special_tokens=False)["input_ids"]
+        except (TemplateError, TypeError, ValueError, KeyError, IndexError):
             return None
-    return marker
+    for index in dict.fromkeys([*candidates, tokenizer.eos_token_id]):
+        token = tokens.get(index)
+        if token is None or not token.special or token.normalized:
+            continue
+        if token.single_word or token.lstrip or token.rstrip:
+            continue
+        text = token.content
+        # An adjacent single_word token must see the same word boundary
+        # as at the start of a suffix, even under Rust's Unicode rules.
+        if not text or text[-1] not in punctuation or text[-1] == "_":
+            continue
+        prefixes = tuple(text[:i] for i in range(1, len(text)))
+        if any(
+            text in other.content or other.content.endswith(prefixes)
+            for i, other in tokens.items()
+            if i != index
+        ):
+            continue
+        # "aba" appears twice in "ababa". rfind would select the second
+        # while the tokenizer consumes the first. Never cache such a key.
+        overlaps = tuple(
+            (text + text[len(p) :]).encode() for p in prefixes if text.endswith(p)
+        )
+        return Boundary(text, text.encode(), index, overlaps)
+    return None
 
 
-def shared_end(text: bytes, old: bytes) -> int:
-    """Last complete message in the common prefix. A new user turn can
+def shared_end(text: bytes, old: bytes, marker: bytes) -> int:
+    """Last complete marker in the common prefix. A new user turn can
     rewrite earlier reasoning, so the last message need not still match."""
     if text.startswith(old):
         return len(old)
@@ -149,8 +190,8 @@ def shared_end(text: bytes, old: bytes) -> int:
             lo = mid
         else:
             hi = mid - 1
-    pos = old.rfind(END_BYTES, 0, lo)
-    return 0 if pos < 0 else pos + len(END_BYTES)
+    pos = old.rfind(marker, 0, lo)
+    return 0 if pos < 0 else pos + len(marker)
 
 
 class PromptCache:
@@ -159,8 +200,8 @@ class PromptCache:
     prefix. Keep only text through a complete delimiter, in UTF-8 so one
     emoji in a long ASCII prompt doesn't quadruple its stored size."""
 
-    def __init__(self, marker: int, budget: int) -> None:
-        self.marker = marker
+    def __init__(self, boundary: Boundary, budget: int) -> None:
+        self.boundary = boundary
         self.budget = budget
         self.used = 0
         self.lock = Lock()
@@ -177,7 +218,7 @@ class PromptCache:
             ]
         best, match = 0, None
         for key, entry in neighbors:
-            cut = shared_end(text, key)
+            cut = shared_end(text, key, self.boundary.raw)
             if cut > best:
                 best, match = cut, (key, entry)
         if match is None:
@@ -187,7 +228,7 @@ class PromptCache:
             if key in self.entries:
                 self.entries.move_to_end(key)
         # Count back from the end, so an append scans no history.
-        count = int(ends[-1 - key.count(END_BYTES, best)]) + 1
+        count = int(ends[-1 - key.count(self.boundary.raw, best)]) + 1
         return best, ids, count
 
     def remember(self, text: bytes, ids: PromptIds) -> None:
@@ -196,8 +237,10 @@ class PromptCache:
         )
         if size > self.budget:
             return
-        ends = np.flatnonzero(ids.tokens == self.marker)
-        if not len(ends) or len(ends) != text.count(END_BYTES):
+        if any(pair in text for pair in self.boundary.overlaps):
+            return
+        ends = np.flatnonzero(ids.tokens == self.boundary.token_id)
+        if not len(ends) or len(ends) != text.count(self.boundary.raw):
             return
         size += ends.nbytes + 512  # Boundary array and per-entry bookkeeping.
         if size > self.budget:
@@ -238,8 +281,8 @@ class Tokenizer:
 
         self.tokenizer = AutoTokenizer.from_pretrained(model)
         self.precompute_hashes = precompute_hashes
-        marker = message_end(self.tokenizer) if cache_bytes > 0 else None
-        self.cache = PromptCache(marker, cache_bytes) if marker is not None else None
+        boundary = message_boundary(self.tokenizer) if cache_bytes > 0 else None
+        self.cache = PromptCache(boundary, cache_bytes) if boundary else None
 
     def chat_ids(
         self,
@@ -260,9 +303,8 @@ class Tokenizer:
         old = key = None
         count = 0
         cache = self.cache
-        end = text.rfind(END) if cache else -1
-        if cache and end >= 0:
-            stop = end + len(END)
+        if cache and (end := text.rfind(cache.boundary.text)) >= 0:
+            stop = end + len(cache.boundary.text)
             key = text[:stop].encode()
             cut, old, count = cache.match(key)
             if old is not None:

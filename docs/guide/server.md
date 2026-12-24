@@ -34,12 +34,17 @@ start the admission server for your engine.
 | `--poll-interval` | `0.5` | Load-snapshot consistency check interval in seconds (`0` disables) |
 | `--quiet-requests` | off | Suppress per-request dispatch logs |
 
-For compatible byte-level BPE tokenizers such as Qwen3.6, Nimbus reuses
-identical text through a complete `<|im_end|>` marker across requests,
-including across sessions. It renders the template on every turn, so a
-change to earlier messages or tools also changes what can be reused.
-Other tokenizers and prompts without a safe boundary get a full encode.
+Nimbus renders the full template each turn. For compatible BPE tokenizers
+it can reuse an identical prefix across requests, including across sessions.
+At startup Nimbus checks the template and tokenizer for a special token
+that safely separates the prefix from the rest of the prompt, such as
+`<|im_end|>` for Qwen3.6 or `<|assistant|>` for GLM-5.3-Flash. If a tool or
+an earlier message changes, reuse stops at the last safe boundary before
+that change. Without a safe boundary Nimbus encodes the entire prompt.
 The cache budget excludes requests in progress and the engine's KV cache.
+The manager uses the default 128 MiB per server and does not expose this
+option. To avoid retaining prompt prefixes across requests, run the server
+directly with `--tokenizer-cache-mib 0`.
 
 For a Unix socket, Nimbus refuses to start if anything already occupies the
 path. On shutdown it removes only its own socket; clear a socket left by a

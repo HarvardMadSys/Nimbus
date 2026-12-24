@@ -15,6 +15,7 @@ from tokenizers import (
     models,
     normalizers,
     pre_tokenizers,
+    processors,
 )
 from tokenizers import (
     Tokenizer as Backend,
@@ -22,12 +23,12 @@ from tokenizers import (
 
 from llm_nimbus.engines.sglang import prefix_hashes
 from llm_nimbus.server.tokenizer import (
-    END,
     Tokenizer,
     template_messages,
     template_tools,
 )
 
+END = "<|im_end|>"
 TOOL = {
     "type": "function",
     "function": {"name": "read_file", "description": "Read.", "parameters": {}},
@@ -84,7 +85,16 @@ class Tools(unittest.TestCase):
 
 
 def tokenizer(
-    budget=128 * 1024**2, *, extra=None, pre=None, precompute_hashes=True, **flags
+    budget=128 * 1024**2,
+    *,
+    markers=(END,),
+    template=None,
+    extra=None,
+    pre=None,
+    post=None,
+    normalizer=None,
+    precompute_hashes=True,
+    **flags,
 ):
     """A real byte-level BPE with split UTF-8 characters and an NFC normalizer.
     The tiny vocabulary and the template stay offline."""
@@ -93,15 +103,22 @@ def tokenizer(
     vocab = {c: i for i, c in enumerate(pre_tokenizers.ByteLevel.alphabet())}
     vocab["ab"] = len(vocab)
     backend = Backend(models.BPE(vocab, [("a", "b")]))
-    backend.normalizer = normalizers.NFC()
+    backend.normalizer = normalizers.NFC() if normalizer is None else normalizer
     backend.pre_tokenizer = pre or pre_tokenizers.ByteLevel(add_prefix_space=False)
     backend.add_special_tokens(
-        [AddedToken(END, special=True, **{"normalized": False, **flags})]
+        [
+            AddedToken(text, special=True, **{"normalized": False, **flags})
+            for text in markers
+        ]
     )
     if extra:
-        backend.add_tokens([AddedToken(extra, normalized=False)])
+        backend.add_tokens(
+            [AddedToken(extra, normalized=False) if isinstance(extra, str) else extra]
+        )
     fast = PreTrainedTokenizerFast(tokenizer_object=backend)
-    fast.backend_tokenizer.post_processor = None
+    fast.eos_token = markers[0]
+    fast.chat_template = template
+    fast.backend_tokenizer.post_processor = post
     with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=fast):
         return Tokenizer(
             "offline", cache_bytes=budget, precompute_hashes=precompute_hashes
@@ -136,6 +153,63 @@ class Incremental(unittest.TestCase):
             self.assertEqual(ids, expected)
             np.testing.assert_array_equal(ids.hashes, prefix_hashes(expected))
 
+    def test_assistant_boundary_even_with_a_reserved_end_token(self):
+        assistant = "<|assistant|>"
+        template = {
+            "default": "{{ messages[0].content }}<|{{ 'assistant' }}|><think>",
+            "unused": END,
+        }
+        for markers in [(assistant,), (END, assistant)]:
+            with self.subTest(markers=markers):
+                tok = tokenizer(markers=markers, template=template)
+                prefix = "问题 👀" + assistant
+                tok.chat_ids([{"role": "user", "content": "问题 👀"}])
+                self.assertEqual(tok.cache.keys, [prefix.encode()])
+                full = tok.tokenizer
+                tok.tokenizer = mock.Mock(wraps=full)
+                suffix = "answer<|user|>next" + assistant
+                self.check(tok, prefix + suffix)
+                self.assertEqual(tok.tokenizer.call_args_list[0].args, (suffix,))
+
+    def test_discovery_skips_unsafe_and_overlapping_markers(self):
+        reserved, marker = "[stop[", "]go]"
+        tok = tokenizer(
+            markers=(reserved, marker),
+            extra="x[",
+            template="{{ messages[0].content }}[stop[]go]next",
+            post=processors.TemplateProcessing(single="$A"),
+        )
+        self.assertEqual(tok.cache.boundary.text, marker)
+        # rfind sees the second "]go]" but the tokenizer matched the first.
+        collision = "user]go]go]"
+        self.check(tok, collision)
+        self.assertFalse(tok.cache.entries)
+        self.check(tok, collision + "more" + marker)
+        self.check(tok, "user" + marker)
+        self.assertEqual(tok.cache.keys, [b"user]go]"])
+
+    def test_eos_fallback_only_with_a_safe_backend(self):
+        marker = "<utterance>"
+        tok = tokenizer(markers=(marker,), normalizer=normalizers.Sequence([]))
+        self.check(tok, "a" + marker)
+        self.assertEqual(tok.cache.keys, [b"a<utterance>"])
+        tok = tokenizer(
+            markers=(marker,),
+            normalizer=normalizers.Sequence([normalizers.Lowercase()]),
+        )
+        self.assertIsNone(tok.cache)
+        tok = tokenizer(template="{{ raise_exception('need tools') }}")
+        self.assertIsNone(tok.cache)
+
+    def test_a_combining_mark_can_change_the_following_word_boundary(self):
+        word = AddedToken("foo", single_word=True, normalized=False)
+        for marker in ("X\u0301", "X\u203f", "X\u200c", "X_"):
+            with self.subTest(marker=marker):
+                tok = tokenizer(markers=(marker,), extra=word)
+                self.assertIsNone(tok.cache)
+                self.check(tok, marker)
+                self.check(tok, marker + "foo" + marker)
+
     def test_nfc_can_change_a_token_far_before_the_append(self):
         tok = tokenizer()
         prefix = "first" + END
@@ -167,6 +241,8 @@ class Incremental(unittest.TestCase):
     def test_unsafe_delimiters_and_position_sensitive_splits_disable_reuse(self):
         for options in (
             {"budget": 0},
+            {"markers": ("<|assistant|>",), "extra": "<|assistant|>_more"},
+            {"post": processors.TemplateProcessing(single="$A $A")},
             {"extra": END + "_more"},
             {"extra": "a" + END + "b"},
             {"extra": "x<|im_"},
