@@ -1,0 +1,22 @@
+--- a/llm_nimbus/server/leases.py
++++ b/llm_nimbus/server/leases.py
+@@ -525,6 +525,19 @@
+             now_ms = service.now_ms()
+             service.leases[request_id] = entry
+             cached = service.engine.claim(request_id, ids, prompt)
++            if Path("log-tiers").exists():
++                eng=service.engine
++                tiered=getattr(eng,'tiers',None) is not None
++                host=0
++                if cached and tiered:
++                    size=eng.page_size
++                    ends=eng.claims[request_id].hashes[size-1:cached:size]
++                    host=cached-size*eng.deepest_gpu(ends)
++                row=dict(caller=request.caller_request_id,rid=request_id,prompt=prompt,
++                         cached=cached,host=host,tiered=tiered,
++                         slots=getattr(eng,'host_state_capacity',0),module=__file__)
++                with open("arrival-tiers.jsonl","ab") as dest:
++                    dest.write(msgspec.json.encode(row)+b"\n")
+             service.driver.arrive(
+                 request_id,
+                 prompt,

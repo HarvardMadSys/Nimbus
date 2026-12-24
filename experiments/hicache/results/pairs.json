@@ -1,0 +1,8 @@
+{
+  "AB": {"observed_in_A": 813, "miss_or_error_in_B_on_A_ids": 61},
+  "BD": {"D_cloud": 92, "B_met_both": 77, "B_met_both_with_host_hit": 23},
+  "EF": {
+    "local_local": 1600, "cloud_cloud": 44, "cloud_local": 40, "local_cloud": 27,
+    "F_host_predicted_local": 19, "F_host_true_positive": 19, "F_host_true_positive_on_cloud_local": 5
+  }
+}

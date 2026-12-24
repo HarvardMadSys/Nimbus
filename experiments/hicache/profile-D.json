@@ -1,0 +1,50 @@
+{
+  "chunk_size_tokens": 8192,
+  "context_tokens": 262138,
+  "kv_capacity_tokens": 1718016,
+  "margins_ms": {
+    "decode": 1.277,
+    "prefill": 472.987
+  },
+  "max_running_requests": 48,
+  "min_chunk_tokens": 1,
+  "mixed_batches": false,
+  "model_context_tokens": 1048576,
+  "name": "glm",
+  "page_size": 256,
+  "provider": {
+    "cached_input_discount": 0.0,
+    "input_usd_per_token": 0.0,
+    "margin_ms": 30.0,
+    "output_usd_per_token": 0.0,
+    "stream_ms_per_token": 0.0,
+    "ttft_fixed_ms": 0.0,
+    "ttft_per_input_token_ms": 0.0
+  },
+  "slo": {
+    "output_allowance_tokens": 4096,
+    "tpot_ms": 50.0,
+    "ttft_fixed_ms": 0.0,
+    "ttft_per_token_ms": 0.0,
+    "ttft_threshold_tokens": 0
+  },
+  "slot_order": false,
+  "step": {
+    "decode_kv_attention_work_ms": 3.5799842513217526e-08,
+    "decode_step_overhead_ms": 7.572832114282474,
+    "decode_token_work_ms": 0.2526085081818378,
+    "mixed_attention_work_ms": 0.0,
+    "mixed_decode_kv_attention_work_ms": null,
+    "mixed_decode_overhead_ms": null,
+    "mixed_decode_token_work_ms": null,
+    "prefill_attention_work_ms": 6.238141011372275e-08,
+    "prefill_batch_overhead_ms": 48.065109877018,
+    "prefill_cached_token_ms": 0.0,
+    "prefill_chunk_overhead_ms": 0.0,
+    "prefill_request_ms": 5.365202735121764,
+    "prefill_token_work_ms": 0.2133137606053007
+  },
+  "steps_ahead": 2,
+  "tail_tokens": [],
+  "workload": "coding"
+}

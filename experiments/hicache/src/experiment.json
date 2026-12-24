@@ -1,0 +1,28 @@
+{
+  "policy": "certified_commit",
+  "seed": 0,
+  "slo": {
+    "ttft_fixed_ms": 60000.0,
+    "ttft_per_token_ms": 0.0,
+    "ttft_threshold_tokens": 0,
+    "tpot_ms": 50.0,
+    "output_allowance_tokens": 4096
+  },
+  "mock_source": "DeepInfra Qwen3.6-35B-A3B FP8 coding proxy, no cache discount",
+  "provider": {
+    "ttft_fixed_ms": 1228.0,
+    "ttft_per_input_token_ms": 0.082761,
+    "stream_ms_per_token": 12.02,
+    "input_usd_per_token": 1e-07,
+    "output_usd_per_token": 9.5e-07,
+    "cached_input_discount": 0.0,
+    "margin_ms": 30.0
+  },
+  "window_sha256": "8ef2e0c48c4cf86fbe5ebde2d71d760c10fb6ab647acb25210a40314ea5baa65",
+  "lane_port_stride": 100,
+  "trace": "2026-09-02T13:00Z",
+  "replay": "dependency-aware",
+  "arrival_window_s": 3600,
+  "model": "canada-quant/GLM-5.3-Flash-W4A16-MTP",
+  "revision": "5681f7c2dc6436d63f82ab6fb892b4f5062b8304"
+}

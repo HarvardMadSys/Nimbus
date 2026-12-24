@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="310" viewBox="0 0 920 310" role="img" aria-labelledby="title">
+<title id="title">Mock costs and consecutive offloads in the four Nimbus runs</title>
+<rect width="920" height="310" fill="white"/>
+<g font-family="Arial, sans-serif" font-size="15" fill="#152b43">
+<text x="22" y="32" font-weight="700">Run</text>
+<text x="210" y="32" font-weight="700">Mock cost (USD)</text>
+<text x="580" y="32" font-weight="700">Offloaded turns</text>
+<text x="22" y="72" font-weight="700">C</text>
+<text x="52" y="72" font-weight="400">HiCache off</text>
+<rect x="210" y="58" width="249.18" height="17" fill="#326090"/>
+<text x="469.181056" y="72" font-weight="400">$2.769</text>
+<rect x="580" y="58" width="66.00" height="17" fill="#15766b"/>
+<rect x="646" y="58" width="198.00" height="17" fill="#a9d7cd"/>
+<text x="854" y="72" font-weight="400">132</text>
+<text x="22" y="117" font-weight="700">D</text>
+<text x="52" y="117" font-weight="400">HiCache on</text>
+<rect x="210" y="103" width="178.21" height="17" fill="#326090"/>
+<text x="398.2129285" y="117" font-weight="400">$1.980</text>
+<rect x="580" y="103" width="58.00" height="17" fill="#15766b"/>
+<rect x="638" y="103" width="126.00" height="17" fill="#a9d7cd"/>
+<text x="774" y="117" font-weight="400">92</text>
+<text x="22" y="180" font-weight="700">E</text>
+<text x="52" y="180" font-weight="400">HiCache on</text>
+<rect x="210" y="166" width="157.59" height="17" fill="#326090"/>
+<text x="377.587678" y="180" font-weight="400">$1.751</text>
+<rect x="580" y="166" width="58.00" height="17" fill="#15766b"/>
+<rect x="638" y="166" width="110.00" height="17" fill="#a9d7cd"/>
+<text x="758" y="180" font-weight="400">84</text>
+<text x="22" y="225" font-weight="700">F</text>
+<text x="52" y="225" font-weight="400">Tiered mirror</text>
+<rect x="210" y="211" width="136.85" height="17" fill="#326090"/>
+<text x="356.84873949999997" y="225" font-weight="400">$1.521</text>
+<rect x="580" y="211" width="34.00" height="17" fill="#15766b"/>
+<rect x="614" y="211" width="108.00" height="17" fill="#a9d7cd"/>
+<text x="732" y="225" font-weight="400">71</text>
+<path d="M22 140H898" stroke="#d8dfe5"/>
+<text x="22" y="274" font-weight="400">Compare C with D and E with F. D and E repeat the stock policy.</text>
+<rect x="580" y="260" width="17.00" height="17" fill="#15766b"/>
+<text x="604" y="274" font-weight="400">Sequence start</text>
+<rect x="735" y="260" width="17.00" height="17" fill="#a9d7cd"/>
+<text x="759" y="274" font-weight="400">Continuation</text>
+</g>
+</svg>
