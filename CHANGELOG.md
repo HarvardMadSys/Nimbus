@@ -9,6 +9,9 @@ extra the router as a process, `llm_nimbus/server/`.
   reuses complete message prefixes with compatible tokenizers such as
   Qwen3.6. Set `--tokenizer-cache-mib` to change the 128 MiB budget or
   to `0` to disable reuse.
+- Added the local manager, control client and managed lease context. The
+  existing engine profiles, lease frames and HTTP 409 offload contract remain
+  compatible. Server and manager share a multi-architecture container image.
 
 ## 0.3.0, 2026-12-20
 

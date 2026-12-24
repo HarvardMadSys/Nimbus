@@ -53,6 +53,10 @@ the core library. It uses only the Python standard library.
 python -m pip install llm-nimbus
 ```
 
+For [Docker deployments and managed engines](https://github.com/HarvardMadSys/Nimbus/blob/main/docker/README.md),
+use the same image in `server` or `manager` mode. Gateways can install
+`llm-nimbus[client]` to reconcile engines and guard managed leases.
+
 ### Try it offline
 
 The [simulation](https://github.com/HarvardMadSys/Nimbus/blob/main/examples/simulation.py)
