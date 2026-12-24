@@ -61,6 +61,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--engine-url", required=True)
     parser.add_argument(
+        "--tokenizer-cache-mib",
+        type=int,
+        default=128,
+        help="MiB for reusing tokenized chat prefixes, 0 to disable",
+    )
+    parser.add_argument(
         "--kv-events-endpoint",
         default=None,
         help="ZMQ endpoint for SGLang's cache events, in place of the one "
@@ -137,6 +143,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--lease-socket and --listen need separate sockets")
     if not 0 <= args.lease_idle_timeout < math.inf:
         parser.error("--lease-idle-timeout must be finite and nonnegative")
+    if args.tokenizer_cache_mib < 0:
+        parser.error("--tokenizer-cache-mib must be nonnegative")
     if args.kv_events_endpoint is not None:
         if args.engine != "sglang":
             parser.error("--kv-events-endpoint is only for --engine sglang")
@@ -158,7 +166,11 @@ def _service(args: argparse.Namespace, profile: Profile) -> Service:
     return Service(
         profile,
         engine,
-        Tokenizer(profile.name),
+        Tokenizer(
+            profile.name,
+            cache_bytes=args.tokenizer_cache_mib * 1024**2,
+            precompute_hashes=args.engine == "sglang",
+        ),
         Telemetry(args.telemetry),
         policy=args.policy,
         model=profile.name,

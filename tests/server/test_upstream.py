@@ -17,6 +17,7 @@ from contextlib import aclosing
 from typing import Self
 
 import httpx
+import numpy as np
 
 from llm_nimbus.server.upstream import (
     Chunk,
@@ -30,10 +31,10 @@ from tests.server.fixtures import sse
 
 
 def mock_endpoint(events: list[dict]) -> Upstream:
-    seen: list[dict] = []
+    seen: list[httpx.Request] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(json.loads(request.content))
+        seen.append(request)
         return httpx.Response(
             200, content=sse(events), headers={"content-type": "text/event-stream"}
         )
@@ -81,7 +82,9 @@ class Streams(unittest.TestCase):
             (usage.prompt_tokens, usage.completion_tokens, usage.cached_tokens),
             (400, 3, 384),
         )
-        sent = endpoint.seen[0]
+        request = endpoint.seen[0]
+        self.assertEqual(request.headers["content-type"], "application/json")
+        sent = json.loads(request.content)
         self.assertTrue(sent["stream"])
         self.assertEqual(sent["stream_options"], {"include_usage": True})
 
@@ -292,7 +295,9 @@ class Server:
 
 
 async def read_all(upstream: Upstream, **body) -> list[Chunk]:
-    return [c async for c in upstream.stream("/v1/completions", {"prompt": [1]})]
+    return [
+        c async for c in upstream.stream("/v1/completions", {"prompt": [1], **body})
+    ]
 
 
 async def until(condition, timeout_s: float = 2.0) -> None:
@@ -303,6 +308,21 @@ async def until(condition, timeout_s: float = 2.0) -> None:
 
 
 class OwnConnections(unittest.TestCase):
+    def test_compact_and_caller_supplied_ids_reach_the_engine_as_json_arrays(self):
+        async def run():
+            async with Server(
+                lambda n, body: event_stream(COMPLETION_EVENTS)
+            ) as server:
+                upstream = Upstream(server.url)
+                async with aclosing(upstream):
+                    await read_all(
+                        upstream, prompt=np.array([0, 2**32 - 1], dtype=np.uint32)
+                    )
+                    await read_all(upstream, prompt=[1, 2**64 - 1])
+                return [body["prompt"] for body, _ in server.requests]
+
+        self.assertEqual(asyncio.run(run()), [[0, 2**32 - 1], [1, 2**64 - 1]])
+
     def test_streams_parse_and_share_one_kept_connection(self) -> None:
         async def run():
             async with Server(

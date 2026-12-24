@@ -319,9 +319,11 @@ class Upstream:
         abort."""
         request_body = {**body, "stream": True}
         request_body.setdefault("stream_options", {"include_usage": True})
+        # Only the wire bytes need to survive until the first stream step.
+        payload = orjson.dumps(request_body, option=orjson.OPT_SERIALIZE_NUMPY)
         if self.streams_by_http:
-            return self._stream_by_http(path, request_body, headers or {}, sent)
-        return self._stream(path, request_body, headers or {}, sent)
+            return self._stream_by_http(path, payload, headers or {}, sent)
+        return self._stream(path, payload, headers or {}, sent)
 
     async def post(self, path: str, body: Mapping[str, Any]) -> None:
         """POST a request that is not a stream, on a connection of the pool as a
@@ -382,14 +384,16 @@ class Upstream:
     async def _stream_by_http(
         self,
         path: str,
-        request_body: dict[str, Any],
+        payload: bytes,
         headers: Mapping[str, str],
         sent: Callable[[float], None] | None,
     ) -> AsyncIterator[Chunk]:
+        request_headers = httpx.Headers(headers)
+        request_headers.setdefault("Content-Type", "application/json")
         if sent is not None:
             sent(self.now_ms())
         async with self.http.stream(
-            "POST", path, json=request_body, headers=dict(headers)
+            "POST", path, content=payload, headers=request_headers
         ) as response:
             if response.status_code >= 400:
                 text = (await response.aread()).decode(errors="replace")
@@ -410,13 +414,13 @@ class Upstream:
     async def _stream(
         self,
         path: str,
-        request_body: dict[str, Any],
+        payload: bytes,
         headers: Mapping[str, str],
         sent: Callable[[float], None] | None,
     ) -> AsyncIterator[Chunk]:
-        payload = orjson.dumps(request_body)
         request = self._request(path, payload, headers, "text/event-stream")
         connection, response = await self._send(request, payload, sent)
+        del payload
         # Whether the response ended, so the connection can carry another.
         ended = False
         try:

@@ -8,8 +8,17 @@ into its reasoning, its answer, and its tool calls, in the model's own format.""
 from __future__ import annotations
 
 import json
+import sys
+from bisect import bisect_left, insort
+from collections import OrderedDict
 from collections.abc import Mapping
-from typing import Any
+from string import punctuation
+from threading import Lock
+from typing import Any, NamedTuple
+
+import numpy as np
+
+from llm_nimbus.engines.sglang import HASH_SEED, PromptIds, prefix_hashes
 
 
 def template_kwargs(body: Mapping[str, Any]) -> dict[str, Any]:
@@ -82,21 +91,205 @@ def call_arguments(call: Any) -> Any:
     return {**call, "function": {**call["function"], "arguments": parsed}}
 
 
+class Boundary(NamedTuple):
+    text: str
+    raw: bytes
+    token_id: int
+    overlaps: tuple[bytes, ...]
+
+
+def message_boundary(tokenizer: Any) -> Boundary | None:
+    """A literal delimiter isolated before normalization and pre-tokenization.
+    A longer added token spanning the cut could change how it was matched."""
+    from jinja2 import TemplateError
+    from tokenizers import models, normalizers, pre_tokenizers, processors
+
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or not tokenizer.is_fast:
+        return None
+    normalizer, post = backend.normalizer, backend.post_processor
+    if isinstance(normalizer, normalizers.Sequence) and len(normalizer) == 0:
+        normalizer = None
+    # Turning off special tokens alone does not make a template an identity:
+    # e.g. "$A $A" duplicates the input. Accept only the exact passthrough.
+    if isinstance(post, processors.TemplateProcessing):
+        if (
+            post.__getstate__()
+            != processors.TemplateProcessing(single="$A").__getstate__()
+        ):
+            return None
+    elif not isinstance(post, (processors.ByteLevel, type(None))):
+        return None
+    if (
+        not isinstance(backend.model, models.BPE)
+        or backend.model.dropout
+        or not isinstance(normalizer, (normalizers.NFC, type(None)))
+        or getattr(tokenizer, "split_special_tokens", False)
+        or getattr(backend, "encode_special_tokens", False)
+    ):
+        return None
+    # A pre-tokenizer such as Metaspace can treat a standalone suffix
+    # differently at offset zero. Only split each isolated span locally.
+    pre = backend.pre_tokenizer
+    parts = pre if isinstance(pre, pre_tokenizers.Sequence) else [pre]
+    if not all(
+        isinstance(p, (pre_tokenizers.Split, pre_tokenizers.ByteLevel)) for p in parts
+    ):
+        return None
+    # Probe the rendered template, not the model name or the Jinja source.
+    # The probe only orders candidates. Isolation must hold for every input.
+    tokens = tokenizer.added_tokens_decoder
+    candidates = []
+    if getattr(tokenizer, "chat_template", None):
+        try:
+            prompt = tokenizer.apply_chat_template(
+                [{"role": "user", "content": "Hi"}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            tail = prompt.rpartition("Hi")[2]
+            candidates = tokenizer(tail, add_special_tokens=False)["input_ids"]
+        except (TemplateError, TypeError, ValueError, KeyError, IndexError):
+            return None
+    for index in dict.fromkeys([*candidates, tokenizer.eos_token_id]):
+        token = tokens.get(index)
+        if token is None or not token.special or token.normalized:
+            continue
+        if token.single_word or token.lstrip or token.rstrip:
+            continue
+        text = token.content
+        # An adjacent single_word token must see the same word boundary
+        # as at the start of a suffix, even under Rust's Unicode rules.
+        if not text or text[-1] not in punctuation or text[-1] == "_":
+            continue
+        prefixes = tuple(text[:i] for i in range(1, len(text)))
+        if any(
+            text in other.content or other.content.endswith(prefixes)
+            for i, other in tokens.items()
+            if i != index
+        ):
+            continue
+        # "aba" appears twice in "ababa". rfind would select the second
+        # while the tokenizer consumes the first. Never cache such a key.
+        overlaps = tuple(
+            (text + text[len(p) :]).encode() for p in prefixes if text.endswith(p)
+        )
+        return Boundary(text, text.encode(), index, overlaps)
+    return None
+
+
+def shared_end(text: bytes, old: bytes, marker: bytes) -> int:
+    """Last complete marker in the common prefix. A new user turn can
+    rewrite earlier reasoning, so the last message need not still match."""
+    if text.startswith(old):
+        return len(old)
+    lo, hi = 0, min(len(text), len(old))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if text.startswith(old[lo:mid], lo):
+            lo = mid
+        else:
+            hi = mid - 1
+    pos = old.rfind(marker, 0, lo)
+    return 0 if pos < 0 else pos + len(marker)
+
+
+class PromptCache:
+    """Recent rendered prompts, ordered by recency for eviction and by text
+    for lookup. One of the two lexical neighbors has the longest common
+    prefix. Keep only text through a complete delimiter, in UTF-8 so one
+    emoji in a long ASCII prompt doesn't quadruple its stored size."""
+
+    def __init__(self, boundary: Boundary, budget: int) -> None:
+        self.boundary = boundary
+        self.budget = budget
+        self.used = 0
+        self.lock = Lock()
+        self.keys: list[bytes] = []
+        self.entries: OrderedDict[bytes, tuple[PromptIds, np.ndarray, int]] = (
+            OrderedDict()
+        )
+
+    def match(self, text: bytes) -> tuple[int, PromptIds | None, int]:
+        with self.lock:
+            i = bisect_left(self.keys, text)
+            neighbors = [
+                (key, self.entries[key]) for key in self.keys[max(0, i - 1) : i + 1]
+            ]
+        best, match = 0, None
+        for key, entry in neighbors:
+            cut = shared_end(text, key, self.boundary.raw)
+            if cut > best:
+                best, match = cut, (key, entry)
+        if match is None:
+            return 0, None, 0
+        key, (ids, ends, _) = match
+        with self.lock:
+            if key in self.entries:
+                self.entries.move_to_end(key)
+        # Count back from the end, so an append scans no history.
+        count = int(ends[-1 - key.count(self.boundary.raw, best)]) + 1
+        return best, ids, count
+
+    def remember(self, text: bytes, ids: PromptIds) -> None:
+        size = (
+            sys.getsizeof(text) + sys.getsizeof(ids.tokens) + sys.getsizeof(ids.hashes)
+        )
+        if size > self.budget:
+            return
+        if any(pair in text for pair in self.boundary.overlaps):
+            return
+        ends = np.flatnonzero(ids.tokens == self.boundary.token_id)
+        if not len(ends) or len(ends) != text.count(self.boundary.raw):
+            return
+        size += ends.nbytes + 512  # Boundary array and per-entry bookkeeping.
+        if size > self.budget:
+            return
+        with self.lock:
+            # A longer key covers every boundary of a shorter one. Keep
+            # only the longer key, whichever worker finishes first. In this
+            # order only an immediate neighbor can cover or be covered.
+            i = bisect_left(self.keys, text)
+            if i < len(self.keys) and self.keys[i].startswith(text):
+                self.entries.move_to_end(self.keys[i])
+                return
+            if i and text.startswith(self.keys[i - 1]):
+                _, _, cost = self.entries.pop(self.keys.pop(i - 1))
+                self.used -= cost
+            # Bound sorted list shifts even with many tiny prompts.
+            while self.used + size > self.budget or len(self.keys) >= 4096:
+                key, (_, _, cost) = self.entries.popitem(last=False)
+                self.keys.pop(bisect_left(self.keys, key))
+                self.used -= cost
+            insort(self.keys, text)
+            self.entries[text] = ids, ends, size
+            self.used += size
+
+
 class Tokenizer:
     """The model's tokenizer and chat template, loaded from its files; encoding runs
     off the event loop."""
 
-    def __init__(self, model: str) -> None:
+    def __init__(
+        self,
+        model: str,
+        *,
+        cache_bytes: int = 128 * 1024**2,
+        precompute_hashes: bool = True,
+    ) -> None:
         from transformers import AutoTokenizer
 
         self.tokenizer = AutoTokenizer.from_pretrained(model)
+        self.precompute_hashes = precompute_hashes
+        boundary = message_boundary(self.tokenizer) if cache_bytes > 0 else None
+        self.cache = PromptCache(boundary, cache_bytes) if boundary else None
 
     def chat_ids(
         self,
         messages: list[dict[str, Any]],
         kwargs: Mapping[str, Any] | None = None,
         tools: list[Any] | None = None,
-    ) -> list[int]:
+    ) -> PromptIds:
         text = self.tokenizer.apply_chat_template(
             template_messages(messages),
             tools=tools,
@@ -104,7 +297,30 @@ class Tokenizer:
             add_generation_prompt=True,
             **(kwargs or {}),
         )
-        return list(self.tokenizer(text, add_special_tokens=False)["input_ids"])
+        return self.text_ids(text)
 
-    def text_ids(self, text: str) -> list[int]:
-        return list(self.tokenizer(text, add_special_tokens=False)["input_ids"])
+    def text_ids(self, text: str) -> PromptIds:
+        old = key = None
+        count = 0
+        cache = self.cache
+        if cache and (end := text.rfind(cache.boundary.text)) >= 0:
+            stop = end + len(cache.boundary.text)
+            key = text[:stop].encode()
+            cut, old, count = cache.match(key)
+            if old is not None:
+                text = key[cut:].decode() + text[stop:]
+        suffix = self.tokenizer(text, add_special_tokens=False)["input_ids"]
+        tokens = np.asarray(suffix, dtype=np.uint32)
+        hashes = None
+        if self.precompute_hashes:
+            previous = old.hashes if old is not None else None
+            seed = int(previous[count - 1]) if previous is not None else HASH_SEED
+            hashes = prefix_hashes(tokens, seed)
+            if previous is not None:
+                hashes = np.concatenate((previous[:count], hashes))
+        if old is not None:
+            tokens = np.concatenate((old.tokens[:count], tokens))
+        ids = PromptIds(tokens, hashes)
+        if cache and key is not None:
+            cache.remember(key, ids)
+        return ids

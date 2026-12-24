@@ -281,6 +281,7 @@ class Leases(unittest.IsolatedAsyncioTestCase):
                     ([1, 2, high], [1, 2, 3], list(range(5)), list(range(7)), []),
                 ):
                     claim.assert_any_call(result.request_id, ids, result.prompt_tokens)
+                    self.assertEqual(service.leases[result.request_id].ids, ())
                     self.assertEqual(
                         result.engine_fields,
                         {"rid": service.engine.rids[result.request_id]},

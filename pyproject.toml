@@ -49,6 +49,7 @@ server = [
     "numpy>=1.26",
     "orjson>=3.10",
     "pyzmq>=26",
+    "tokenizers>=0.20",
     "transformers>=4.45",
     "uvicorn>=0.30",
 ]
@@ -81,6 +82,7 @@ dev = [
     "orjson>=3.10",
     "pyzmq>=26",
     "ruff>=0.16.4",
+    "tokenizers>=0.20",
     "transformers>=4.45",
     "uvicorn>=0.30",
 ]

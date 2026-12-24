@@ -27,9 +27,17 @@
 | `--listen` | `127.0.0.1:8000` | 监听地址 `host:port`、带方括号的 IPv6（如 `[::1]:8000`）或 Unix socket（如 `unix:///run/nimbus/router.sock`） |
 | `--lease-socket` | 无 | SGLang 租约专用的 Unix socket 路径，例如 `/run/nimbus/leases.sock` |
 | `--lease-idle-timeout` | `300` | 服务端连续多久未收到上报就撤销租约（秒），设为 `0` 关闭超时 |
+| `--tokenizer-cache-mib` | `128` | 每个服务进程用于缓存已渲染的提示词前缀、token ID 和前缀哈希的预算，单位为 MiB。设为 `0` 关闭复用。 |
 | `--telemetry` | 无 | 把每条请求的记录追加到指定的 JSONL 文件 |
 | `--poll-interval` | `0.5` | 每隔多少秒核对一次 Nimbus 和引擎记录的负载，设为 `0` 关闭 |
 | `--quiet-requests` | 关 | 不再为每条请求打印调度日志 |
+
+Nimbus 每轮都会重新渲染完整模板。对于兼容的 BPE 分词器，Nimbus 可以跨请求、跨会话复用完全相同的文本前缀。
+启动时，Nimbus 会检查模板和分词器，寻找可安全切分前缀的特殊 token，例如 Qwen3.6 的 `<|im_end|>` 或 GLM-5.3-Flash 的 `<|assistant|>`。
+如果历史消息或工具定义发生变化，Nimbus 只复用改动前最后一个安全边界以内的内容。
+分词器不兼容或找不到安全边界时，Nimbus 会全量分词。缓存预算不包括正在处理的请求和引擎的 KV 缓存。
+Manager 托管时每个服务进程使用默认的 128 MiB 预算，目前不提供此配置项。
+如需避免跨请求保留提示词前缀，请直接启动服务并指定 `--tokenizer-cache-mib 0`。
 
 如果 Unix socket 的路径已被占用，Nimbus 会拒绝启动。正常退出时，Nimbus 只删除自己创建的 socket。
 如果上次进程异常退出，先确认没有其他进程在用这个 socket，再手动清理。

@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import unittest
+import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import replace
@@ -33,8 +34,10 @@ from pathlib import Path
 from unittest import mock
 
 import httpx
+import numpy as np
 from jinja2 import TemplateError
 
+from llm_nimbus.engines.sglang import PromptIds, prefix_hashes
 from llm_nimbus.router import Arrival, RequestState, Router
 from llm_nimbus.server.__main__ import main, parse_args
 from llm_nimbus.server.engines import Engine, LlamaCpp, Sglang
@@ -1634,6 +1637,14 @@ class Startup(unittest.TestCase):
         )
         self.assertTrue(any("2 probes agree with the engine" in m for m in logs.output))
 
+    def test_tokenizer_cache_size(self) -> None:
+        base = ["--profile", "file", "--engine-url", "http://e"]
+        for size in (0, 12):
+            args = parse_args([*base, "--tokenizer-cache-mib", str(size)])
+            self.assertEqual(args.tokenizer_cache_mib, size)
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            parse_args([*base, "--tokenizer-cache-mib", "-1"])
+
     def test_serving_uses_the_profiles_model(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "profile.json"
@@ -1645,7 +1656,9 @@ class Startup(unittest.TestCase):
                 mock.patch("llm_nimbus.server.__main__.uvicorn.run"),
             ):
                 main(["--profile", str(path), "--engine-url", "http://e"])
-                tokenizer.assert_called_once_with("org/model")
+                tokenizer.assert_called_once_with(
+                    "org/model", cache_bytes=128 * 1024**2, precompute_hashes=True
+                )
                 self.assertEqual(service.call_args.kwargs["model"], "org/model")
                 self.assertEqual(service.call_args.kwargs["poll_interval_s"], 0.5)
 
@@ -2164,6 +2177,34 @@ def store_prefix(engine: Sglang) -> None:
 
 
 class RouterState(unittest.IsolatedAsyncioTestCase):
+    async def test_dispatch_releases_prompt_arrays_before_the_first_token(self) -> None:
+        arrays = []
+
+        def tokenize(*args):
+            tokens = np.arange(7, dtype=np.uint32)
+            ids = PromptIds(tokens, prefix_hashes(tokens))
+            arrays.extend((weakref.ref(ids.tokens), weakref.ref(ids.hashes)))
+            return ids
+
+        for path, body, field in (
+            ("/v1/chat/completions", BODY, "input_ids"),
+            ("/v1/completions", {"prompt": "hello", "stream": True}, "prompt"),
+        ):
+            arrays.clear()
+            seen = []
+            service = service_with(ENGINE_INFO, seen)
+            service.tokenizer.chat_ids = service.tokenizer.text_ids = tokenize
+            stream = PausedStream()
+            async with serving(service, stream) as client, asyncio.TaskGroup() as tasks:
+                request = tasks.create_task(client.post(path, json=body))
+                await stream.started.wait()
+                self.assertEqual(service.live["r1"].ids, ())
+                self.assertEqual(len(arrays), 2)
+                await until(lambda: all(ref() is None for ref in arrays))
+                stream.resume()
+                self.assertEqual((await request).status_code, 200)
+                self.assertEqual(seen[0][field], list(range(7)))
+
     async def test_the_profile_and_counts_without_an_engine_to_poll(self) -> None:
         service = service_for()
         service.engine = Engine(service.local)

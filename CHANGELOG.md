@@ -5,6 +5,10 @@ extra the router as a process, `llm_nimbus/server/`.
 
 ## Unreleased
 
+- The server reuses identical prompt prefixes and SGLang hashes across
+  requests when it finds a safe token boundary. The default cache holds
+  up to 128 MiB per server. Set `--tokenizer-cache-mib 0` when starting
+  the server directly to disable reuse.
 - Added the local manager, control client and managed lease context. The
   existing engine profiles, lease frames and HTTP 409 offload contract remain
   compatible. Server and manager share a multi-architecture container image.
