@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-nimbus"
-version = "0.4.0"
+version = "0.4.1"
 description = "SLO-aware routing of LLM requests between one local engine and a remote provider, for a host that does its own I/O"
 readme = "README.md"
 requires-python = ">=3.11,<3.15"

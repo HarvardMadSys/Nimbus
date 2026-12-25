@@ -31,7 +31,7 @@ from llm_nimbus.router import (
 )
 from llm_nimbus.scoring import slo_outcome
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 __all__ = [
     "POLICIES",
