@@ -1,0 +1,575 @@
+--- a/llm_nimbus/engines/sglang.py
++++ b/llm_nimbus/engines/sglang.py
+@@ -80,8 +80,36 @@
+     return isinstance(backend, str) and backend not in ("", "none")
+
+
++def _hicache_field(info: Mapping[str, Any], key: str) -> Any:
++    """Read a HiCache setting from server_info or its first internal_states entry."""
++    states = (info.get("internal_states") or [{}])[0]
++    if key in states and states[key] is not None:
++        return states[key]
++    return info.get(key)
++
++
++def _host_mamba_slots(info: Mapping[str, Any], gpu_slots: int) -> int:
++    """The host Mamba state slots when SGLang's server_info determines them
++    unambiguously, or 0 otherwise (conservative GPU-only fallback)."""
++    if not gpu_slots or not info.get("enable_hierarchical_cache"):
++        return 0
++    mode = _hicache_field(info, "hicache_host_memory_mode") or "cache"
++    if mode != "cache":
++        return 0
++    if _hicache_field(info, "hicache_size"):
++        return 0
++    # Auto-sizing (non-null fraction) can clamp the effective ratio below the
++    # configured hicache_ratio without exposing the final host Mamba slot count.
++    if _hicache_field(info, "hicache_host_memory_fraction") is not None:
++        return 0
++    ratio = _hicache_field(info, "hicache_ratio")
++    if ratio is None or float(ratio) <= 0:
++        return 0
++    return int(gpu_slots * float(ratio))
++
++
+ def warnings(info: Mapping[str, Any], profile: Profile) -> list[str]:
+-    """A prefill batch cap below the context splits a planned batch."""
++    """Settings that cost accuracy or reuse rather than break the contract."""
+     warnings = []
+     cap = info.get("max_prefill_tokens")
+     if cap is not None and cap < profile.context_tokens:
+@@ -90,6 +118,19 @@
+             f"{profile.context_tokens}; a planned batch above it splits into "
+             "consecutive prefill batches"
+         )
++    if info.get("uses_mamba_radix_cache") and info.get("enable_hierarchical_cache"):
++        mode = _hicache_field(info, "hicache_host_memory_mode") or "cache"
++        states = (info.get("internal_states") or [{}])[0]
++        slots = int(
++            states.get("max_mamba_cache_size") or info.get("max_mamba_cache_size") or 0
++        )
++        if mode == "cache" and slots and not _host_mamba_slots(info, slots):
++            warnings.append(
++                "hierarchical cache host Mamba capacity cannot be determined from "
++                "/server_info (explicit --hicache-size or auto-sizing is active); "
++                "the cache mirror counts GPU recurrent states alone unless "
++                "--hicache-ratio is set explicitly without --hicache-size"
++            )
+     return warnings
+
+
+@@ -102,6 +143,31 @@
+ HASH_INVERSE = pow(HASH_MULTIPLIER, -1, 1 << 64)
+ HASH_SEED = 0x243F6A8885A308D3
+ HASH_MASK = (1 << 64) - 1
++
++# Independent storage-tier bits for SGLang's KV event media, plus a marker bit
++# recording that a hybrid recurrent checkpoint has a confirmed host DRAM backup
++# (set only on CPU_PINNED backup of a live state, cleared when host backup is
++# evicted) so GPU reloads restore credit even under GPU-only host sizing fallback.
++TIER_GPU = 1
++TIER_CPU = 2
++TIER_DISK = 4
++TIER_EXTERNAL = 8
++ALL_TIERS = TIER_GPU | TIER_CPU | TIER_DISK | TIER_EXTERNAL
++TIER_STATE = 16
++REUSABLE_TIERS = TIER_GPU | TIER_CPU
++
++
++def medium_tier(medium: Any) -> int:
++    """The tier bit for an event's storage medium, or 0 for an unknown medium."""
++    if medium is None or medium == "GPU":
++        return TIER_GPU
++    if medium == "CPU_PINNED":
++        return TIER_CPU
++    if medium == "DISK":
++        return TIER_DISK
++    if medium == "EXTERNAL":
++        return TIER_EXTERNAL
++    return 0
+
+
+ def extend_hash(value: int, tokens: Iterable[int]) -> int:
+@@ -203,15 +269,24 @@
+     attention alone resumes a prompt from any page it holds. A hybrid model, whose
+     recurrent layers carry a state rather than a page per token, resumes only where
+     the engine saved that state: at the end of a node of its prefix tree, which
+-    every run of pages it stores ends at, and the engine keeps few such states and
+-    evicts them without an event. So for a hybrid model the mirror counts reuse up
+-    to the newest state points alone, as many as the engine holds states, in the
++    every run of newly computed pages ends at, and the engine keeps few such states
++    and evicts them without an event. So for a hybrid model the mirror counts reuse
++    up to the newest state points alone, as many as the engine holds states, in the
+     order the engine stored or matched them; a waiting request whose state point
+-    leaves that set counts on less, which lost() reports."""
++    leaves that set counts on less, which lost() reports.
++
++    When hierarchical caching is enabled in cache mode, the mirror tracks each
++    page's storage tiers (GPU HBM, pinned host DRAM, disk, external) and keeps
++    separate bounded LRUs for GPU and confirmed host recurrent states. Prefix reuse
++    counts GPU pages plus host DRAM pages that SGLang reloads into GPU (honoring
++    SGLang's 10-token minimum for attention-only host KV reloads); when disabled,
++    the mirror keeps `tiers` as None and runs the unmodified GPU-only path."""
+
+     # A long run of pages is applied in parts of PART_PAGES (parts), so that no
+     # single step of applying it takes long.
+     PART_PAGES = 1_024
++    # SGLang skips attention-only full-KV host reloads shorter than this many tokens.
++    LOAD_BACK_TOKENS = 10
+
+     def __init__(self) -> None:
+         # By the engine's page hash, each stored page's prefix hash; and by prefix
+@@ -220,13 +295,19 @@
+         # full collection walks every object it tracks while the event loop waits.
+         self.hashes = ShardedDict()
+         self.pages = ShardedDict()
++        # Allocated only when hierarchical caching is enabled at configuration time.
++        self.tiers: ShardedDict | None = None
++        self.reusable_tiers = TIER_GPU
++        self.host_pages = 0
+         self.page_size = 1
+         # For a hybrid model, which counts reuse at state points alone: the last page
+         # of each run the engine stored, least recently stored or matched first,
+-        # and how many the engine holds states for.
++        # separately for GPU HBM and confirmed host DRAM state pools.
+         self.states_only = False
+         self.states: OrderedDict[int, None] = OrderedDict()
+         self.state_capacity = 0
++        self.host_states: OrderedDict[int, None] = OrderedDict()
++        self.host_state_capacity = 0
+         # Waiting requests' claims, the requests whose claims end at each page, and
+         # the claims that shrank since lost() last reported.
+         self.claims: dict[str, Claim] = {}
+@@ -236,17 +317,55 @@
+         # dispatch, once lost() has some to report.
+         self.on_lost: Callable[[], None] | None = None
+
++    def configure_tiers(self, info: Mapping[str, Any]) -> None:
++        """Enable or disable multi-tier tracking from the engine's server_info."""
++        enabled = bool(info.get("enable_hierarchical_cache"))
++        mode = _hicache_field(info, "hicache_host_memory_mode") or "cache"
++        reusable = REUSABLE_TIERS if (enabled and mode == "cache") else TIER_GPU
++        if (
++            enabled != (self.tiers is not None) or reusable != self.reusable_tiers
++        ) and len(self.hashes):
++            self.clear()
++            self.report_lost()
++        if not enabled:
++            self.tiers = None
++            self.reusable_tiers = TIER_GPU
++            self.host_pages = 0
++            self.host_states.clear()
++            self.host_state_capacity = 0
++            return
++        if self.tiers is None:
++            self.tiers = ShardedDict()
++        self.reusable_tiers = reusable
++        if mode != "cache":
++            self.host_states.clear()
++            self.host_state_capacity = 0
++
+     def recurrent_model(self, info: Mapping[str, Any]) -> None:
+-        """Count reuse up to state points alone, as many as the engine's state
+-        slots, which also hold the running requests' states: so at most as many as
+-        the engine still has."""
++        """Count reuse up to state points alone, as many as the engine's GPU state
++        slots, plus confirmed host state slots when HiCache host cache sizing is
++        known from server_info."""
++        self.configure_tiers(info)
+         states = (info.get("internal_states") or [{}])[0]
+         slots = int(
+             states.get("max_mamba_cache_size") or info.get("max_mamba_cache_size") or 0
+         )
++        host_slots = _host_mamba_slots(info, slots)
+         self.state_capacity = slots
++        self.host_state_capacity = host_slots
+         self.states_only = True
+-        if slots:
++        self._trim_host_states()
++        self._trim_states()
++        self.report_lost()
++        if slots and host_slots:
++            log.info(
++                "a hybrid model resumes a prompt only where the engine saved a "
++                "recurrent state, so the cache mirror counts reuse up to the newest "
++                "%d GPU and %d host state points",
++                slots,
++                host_slots,
++            )
++        elif slots:
+             log.info(
+                 "a hybrid model resumes a prompt only where the engine saved a "
+                 "recurrent state, so the cache mirror counts reuse up to the newest "
+@@ -264,22 +383,47 @@
+         it would whole: each stored part hangs under the last page of the part
+         before, and only the last part ends at the run's recurrent state. Each part
+         comes with whether it ends the run."""
+-        kind = event["type"]
+-        if kind == "BlockStored":
+-            pages, tokens, size = _stored_blocks(event)
+-        elif kind == "BlockRemoved":
+-            pages = _block_hashes(event)
+-        else:
++        if event["type"] == "BlockStored":
++            _stored_blocks(event)
++        elif event["type"] == "BlockRemoved":
++            _block_hashes(event)
++        pages = event.get("block_hashes")
++        if not isinstance(pages, list) or len(pages) <= self.PART_PAGES:
+             return [(event, True)]
+-        if len(pages) <= self.PART_PAGES:
++        # Attention-only host reloads enforce LOAD_BACK_TOKENS, which makes GPU
++        # tier updates non-monotonic across partial slices when page_size < 10
++        # and host pages exist; apply host-to-GPU promotions and GPU removals
++        # touching a waiting claim whole so claims see one atomic transition,
++        # while fresh GPU stores and unrelated GPU-only evictions still split.
++        if (
++            self.host_pages
++            and self.reusable_tiers != TIER_GPU
++            and not self.states_only
++            and self.page_size < self.LOAD_BACK_TOKENS
++            and bool(self.resting)
++            and medium_tier(event.get("medium")) == TIER_GPU
++            and (
++                (
++                    event["type"] == "BlockRemoved"
++                    and not self.resting.keys().isdisjoint(pages)
++                )
++                or (
++                    event["type"] == "BlockStored"
++                    and self.tiers is not None
++                    and pages[0] in self.tiers
++                )
++            )
++        ):
+             return [(event, True)]
+         step = self.PART_PAGES
+         starts = range(0, len(pages), step)
+-        if kind == "BlockRemoved":
++        if event.get("type") != "BlockStored":
+             return [
+                 ({**event, "block_hashes": pages[at : at + step]}, True)
+                 for at in starts
+             ]
++        tokens = event["token_ids"]
++        size = event.get("block_size") or len(tokens) // len(pages)
+         return [
+             (
+                 {
+@@ -321,11 +465,16 @@
+         is a state point, where the engine saved a recurrent state with them, unless
+         the event is a part of a run that goes on. A run under a parent the mirror
+         never saw cannot be placed."""
+-        pages, tokens, size = _stored_blocks(event)
++        _stored_blocks(event)
++        if self.tiers is not None:
++            return self._store_tiered(event, run_end)
++        pages = event["block_hashes"]
+         parent = event.get("parent_block_hash")
+         value = HASH_SEED if parent is None else self.hashes.get(parent)
+         if value is None or not pages:
+             return len(pages)
++        tokens = event["token_ids"]
++        size = event.get("block_size") or len(tokens) // len(pages)
+         mask = ShardedDict.MASK
+         hashes, by_hash = self.hashes.shards, self.pages.shards
+         for index, page in enumerate(pages):
+@@ -346,10 +495,100 @@
+             self.save_state(pages[-1])
+         return len(pages)
+
++    def _store_tiered(self, event: Mapping[str, Any], run_end: bool) -> int:
++        """Multi-tier store when hierarchical caching is enabled: records each page's
++        tier bit, indexes reusable tiers, and preserves hybrid checkpoint identity."""
++        pages = event["block_hashes"]
++        bit = medium_tier(event.get("medium"))
++        if not bit or not pages:
++            return len(pages)
++        parent = event.get("parent_block_hash")
++        value = HASH_SEED if parent is None else self.hashes.get(parent)
++        if value is None:
++            return len(pages)
++        tokens = event["token_ids"]
++        size = event.get("block_size") or len(tokens) // len(pages)
++        mask = ShardedDict.MASK
++        hashes, by_hash = self.hashes.shards, self.pages.shards
++        assert self.tiers is not None
++        tiers = self.tiers.shards
++        reusable = self.reusable_tiers
++        tail_is_new = False
++        last_index = len(pages) - 1
++        track_cpu_states = bit == TIER_CPU and self.states_only
++        check_promote = (
++            bit == TIER_GPU
++            and self.reusable_tiers != TIER_GPU
++            and not self.states_only
++            and self.page_size < self.LOAD_BACK_TOKENS
++            and bool(self.resting)
++        )
++        backed: list[int] = []
++        promoted = False
++        for index, page in enumerate(pages):
++            shard = page & mask
++            known = hashes[shard].get(page)
++            if known is not None:
++                value = known
++            else:
++                if index == last_index:
++                    tail_is_new = True
++                if size == 1:
++                    value = (value * HASH_MULTIPLIER + tokens[index] + 1) & HASH_MASK
++                else:
++                    value = extend_hash(
++                        value, tokens[index * size : (index + 1) * size]
++                    )
++                hashes[shard][page] = value
++            prev = tiers[shard].get(page, 0)
++            now = prev | bit
++            tiers[shard][page] = now
++            if bit == TIER_CPU and not (prev & TIER_CPU):
++                self.host_pages += 1
++            if (now & reusable) and (known is None or not (prev & reusable)):
++                by_hash[value & mask][value] = page
++            if track_cpu_states and (page in self.states or page in self.host_states):
++                tiers[shard][page] |= TIER_STATE
++                if self.host_state_capacity > 0:
++                    backed.append(page)
++            elif check_promote and (prev & TIER_CPU) and not (prev & TIER_GPU):
++                promoted = True
++        if backed:
++            # Preserves both intermediate and tail checkpoints across coalesced
++            # CPU_PINNED backups without inventing checkpoints on split prefixes.
++            for page in backed:
++                self.save_host_state(page)
++        elif self.states_only and run_end and bit == TIER_GPU:
++            tail = pages[-1]
++            tail_shard = tail & mask
++            # Only newly computed GPU runs or promotions of known checkpoints
++            # carry a recurrent state; KV load-back of a split prefix does not.
++            if (
++                tail_is_new
++                or tail in self.states
++                or tail in self.host_states
++                or (tiers[tail_shard].get(tail, 0) & TIER_STATE)
++            ):
++                self.save_state(tail)
++                if tail in self.host_states:
++                    self.host_states.move_to_end(tail)
++        if promoted:
++            for end in [
++                page
++                for page in list(self.resting)
++                if not (self.tiers.get(page, 0) & TIER_GPU)
++            ]:
++                if end in self.resting:
++                    self.unrest(end)
++        return len(pages)
++
+     def remove(self, event: Mapping[str, Any]) -> int:
+         """Removed pages, which leave the mirror; a waiting request whose claim ends
+         at one is estimated again."""
+-        pages = _block_hashes(event)
++        _block_hashes(event)
++        if self.tiers is not None:
++            return self._remove_tiered(event)
++        pages = event["block_hashes"]
+         mask = ShardedDict.MASK
+         hashes, by_hash = self.hashes.shards, self.pages.shards
+         for page in pages:
+@@ -364,21 +603,108 @@
+                 self.unrest(page)
+         return len(pages)
+
++    def _remove_tiered(self, event: Mapping[str, Any]) -> int:
++        """Multi-tier remove: clears the evicted tier bit, drops the page from reuse
++        once no reusable tier holds it, and re-estimates affected waiting claims."""
++        pages = event["block_hashes"]
++        bit = medium_tier(event.get("medium"))
++        if not bit:
++            return len(pages)
++        mask = ShardedDict.MASK
++        hashes, by_hash = self.hashes.shards, self.pages.shards
++        assert self.tiers is not None
++        tiers = self.tiers.shards
++        reusable = self.reusable_tiers
++        resting = self.resting
++        affected: list[int] = []
++        for page in pages:
++            shard = page & mask
++            held = tiers[shard].get(page)
++            if held is None:
++                continue
++            remaining = held & ~bit
++            if bit == TIER_GPU:
++                if page in self.states:
++                    del self.states[page]
++                    if page in self.host_states:
++                        self.host_states.move_to_end(page)
++            elif bit == TIER_CPU:
++                if held & TIER_CPU:
++                    self.host_pages -= 1
++                self.host_states.pop(page, None)
++                remaining &= ~TIER_STATE
++            if not (remaining & reusable):
++                value = hashes[shard].get(page)
++                if value is not None and by_hash[value & mask].get(value) == page:
++                    del by_hash[value & mask][value]
++                self.states.pop(page, None)
++                self.host_states.pop(page, None)
++                remaining &= ~TIER_STATE
++            if remaining & ALL_TIERS:
++                tiers[shard][page] = remaining
++            else:
++                del tiers[shard][page]
++                hashes[shard].pop(page, None)
++            if resting and page in resting:
++                affected.append(page)
++        for page in affected:
++            if page in resting:
++                self.unrest(page)
++        return len(pages)
++
++    def _trim_states(self) -> None:
++        while len(self.states) > self.state_capacity:
++            old, _ = self.states.popitem(last=False)
++            if old in self.host_states:
++                self.host_states.move_to_end(old)
++            elif old in self.resting:
++                self.unrest(old)
++
++    def _trim_host_states(self) -> None:
++        while len(self.host_states) > self.host_state_capacity:
++            victim = next(
++                (p for p in self.host_states if p not in self.states),
++                next(iter(self.host_states)),
++            )
++            del self.host_states[victim]
++            if victim not in self.states:
++                if self.host_state_capacity and self.tiers is not None:
++                    shard = victim & ShardedDict.MASK
++                    if victim in self.tiers.shards[shard]:
++                        self.tiers.shards[shard][victim] &= ~TIER_STATE
++                if victim in self.resting:
++                    self.unrest(victim)
++
+     def save_state(self, page: int) -> None:
+-        """The engine saved a recurrent state at the page, or matched one there: the
+-        newest state point, beyond which the oldest no longer counts."""
++        """The engine saved a GPU recurrent state at the page, or matched one there:
++        the newest GPU state point, beyond which the oldest no longer counts on GPU."""
+         self.states[page] = None
+         self.states.move_to_end(page)
+-        while len(self.states) > self.state_capacity:
+-            old, _ = self.states.popitem(last=False)
+-            if old in self.resting:
+-                self.unrest(old)
++        self._trim_states()
++
++    def save_host_state(self, page: int) -> None:
++        """The engine backed up a recurrent state to host DRAM: the newest host state
++        point, beyond which the oldest host-only state leaves the host state pool."""
++        self.host_states[page] = None
++        self.host_states.move_to_end(page)
++        self._trim_host_states()
++
++    def touch_state(self, page: int) -> None:
++        """Refresh a matched recurrent state in whichever state pools hold it."""
++        if page in self.states:
++            self.states.move_to_end(page)
++        if page in self.host_states:
++            self.host_states.move_to_end(page)
+
+     def clear(self) -> None:
+         """Empty the mirror: every waiting request counts on nothing cached."""
+         self.hashes.clear()
+         self.pages.clear()
++        if self.tiers is not None:
++            self.tiers.clear()
++        self.host_pages = 0
+         self.states.clear()
++        self.host_states.clear()
+         self.resting.clear()
+         for request_id, claim in self.claims.items():
+             if claim.cached:
+@@ -420,7 +746,7 @@
+         reuses, and the page they end at: whole pages within all but the last
+         token, which a prefill always computes. A hybrid model reuses up to the
+         deepest state point the mirror counts on; another, up to its deepest page
+-        held."""
++        held, excluding a host-only suffix shorter than LOAD_BACK_TOKENS."""
+         size = self.page_size
+         if len(hashes) > length:
+             raise ValueError("prefix_ids cannot exceed prompt_tokens")
+@@ -433,7 +759,15 @@
+         pages = self.deepest(ends)
+         if not pages:
+             return 0, None
+-        return pages * size, self.pages[int(ends[pages - 1])]
++        end = self.pages[int(ends[pages - 1])]
++        if self.tiers is not None and not (self.tiers[end] & TIER_GPU):
++            gpu = self.deepest_gpu(ends[:pages])
++            if (pages - gpu) * size < self.LOAD_BACK_TOKENS:
++                if not gpu:
++                    return 0, None
++                pages = gpu
++                end = self.pages[int(ends[pages - 1])]
++        return pages * size, end
+
+     def deepest(self, ends: np.ndarray) -> int:
+         """How many of the leading pages the mirror holds, by bisection: the engine
+@@ -447,12 +781,32 @@
+                 high = middle - 1
+         return low
+
++    def deepest_gpu(self, ends: np.ndarray) -> int:
++        """How many of the leading matched pages reside on GPU HBM, by bisection."""
++        tiers = self.tiers
++        assert tiers is not None
++        low, high = 0, len(ends)
++        while low < high:
++            middle = (low + high + 1) // 2
++            page = self.pages.get(int(ends[middle - 1]))
++            if page is not None and (tiers.get(page, 0) & TIER_GPU):
++                low = middle
++            else:
++                high = middle - 1
++        return low
++
+     def deepest_state(self, ends: np.ndarray) -> tuple[int, int | None]:
+         """The prompt's tokens up to the deepest state point it reaches, and that
+         point."""
+-        if not self.states:
++        if not self.states and not self.host_states:
+             return 0, None
+-        points = list(self.states)
++        if not self.host_states:
++            points = list(self.states)
++        else:
++            points = [
++                *self.states,
++                *(page for page in self.host_states if page not in self.states),
++            ]
+         values = np.fromiter(
+             (self.hashes[page] for page in points), dtype=np.uint64, count=len(points)
+         )
+--- a/llm_nimbus/engines/sglang_events.py
++++ b/llm_nimbus/engines/sglang_events.py
+@@ -167,6 +167,7 @@
+         if endpoint is not None and not valid_endpoint(endpoint):
+             raise ValueError(f"invalid cache events endpoint: {endpoint!r}")
+         self.page_size = int(info.get("page_size") or 1)
++        self.configure_tiers(info)
+         if info.get("uses_mamba_radix_cache"):
+             self.recurrent_model(info)
+         config = info.get("kv_events_config")
+--- a/llm_nimbus/server/engines.py
++++ b/llm_nimbus/server/engines.py
+@@ -328,7 +328,7 @@
+                 hashes = claim.hashes if claim is not None else prefix_hashes(ids)
+                 _, end = self.estimate(hashes, len(ids))
+                 if end is not None:
+-                    self.states.move_to_end(end)
++                    self.touch_state(end)
+         rid = f"{request_id}-{uuid.uuid4().hex[:8]}"
+         self.rids[request_id] = rid
+         return {"rid": rid}
